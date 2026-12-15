@@ -28,6 +28,11 @@ const userSchema = new mongoose.Schema(
       enum: ["admin", "agent"],
       default: "agent",
       required: true
+    },
+    sessionVersion: {
+      type: Number,
+      default: 0,
+      select: false
     }
   },
   { timestamps: true }
@@ -50,6 +55,7 @@ userSchema.statics.createWithPassword = async function createWithPassword({
 userSchema.set("toJSON", {
   transform(_document, result) {
     delete result.passwordHash;
+    delete result.sessionVersion;
     delete result.__v;
     return result;
   }

@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { authorize } from "../src/middleware/auth.js";
+import jwt from "jsonwebtoken";
+import {
+  authorize,
+  clearSessionCookie,
+  createAccessToken,
+  getAccessTokenFromRequest,
+  SESSION_COOKIE_NAME,
+  SESSION_MAX_AGE_MS,
+  sessionVersionMatches,
+  setSessionCookie
+} from "../src/middleware/auth.js";
 import { parseLoginInput, parseRegistrationInput } from "../src/validation/auth.js";
 
 test("registration normalizes name and email and permits only standard credentials", () => {
@@ -71,4 +81,67 @@ test("role authorization denies missing users and roles outside the allowlist", 
   assert.equal(errors[1].status, 403);
   assert.equal(errors.length, 2);
   assert.equal(allowed.length, 1);
+});
+
+test("authentication reads an HttpOnly session cookie and still accepts explicit bearer tokens", () => {
+  const cookieRequest = {
+    get: (name) => name === "cookie" ? `theme=dark; ${SESSION_COOKIE_NAME}=cookie.jwt.token` : ""
+  };
+  const bearerRequest = {
+    get: (name) => name === "authorization" ? "Bearer bearer.jwt.token" : ""
+  };
+  assert.equal(getAccessTokenFromRequest(cookieRequest), "cookie.jwt.token");
+  assert.equal(getAccessTokenFromRequest(bearerRequest), "bearer.jwt.token");
+  assert.equal(getAccessTokenFromRequest({ get: () => "" }), undefined);
+});
+
+test("JWTs expire after one hour and carry the session version", () => {
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "test-session-secret-with-at-least-32-characters";
+  try {
+    const token = createAccessToken("507f1f77bcf86cd799439011", 4);
+    const claims = jwt.verify(token, process.env.JWT_SECRET, { issuer: "cargoloop" });
+    assert.equal(claims.sessionVersion, 4);
+    assert.equal(claims.exp - claims.iat, 3600);
+    assert.equal(sessionVersionMatches(4, 4), true);
+    assert.equal(sessionVersionMatches(3, 4), false);
+    assert.equal(sessionVersionMatches(undefined, 4), false);
+  } finally {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test("session cookies are HttpOnly, SameSite strict, and cleared with the same path", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  try {
+    let cookieOptions;
+    let clearOptions;
+    const res = {
+      cookie(name, value, options) {
+        assert.equal(name, SESSION_COOKIE_NAME);
+        assert.equal(value, "signed.jwt");
+        cookieOptions = options;
+      },
+      clearCookie(name, options) {
+        assert.equal(name, SESSION_COOKIE_NAME);
+        clearOptions = options;
+      }
+    };
+    setSessionCookie(res, "signed.jwt");
+    clearSessionCookie(res);
+    assert.equal(cookieOptions.httpOnly, true);
+    assert.equal(cookieOptions.secure, true);
+    assert.equal(cookieOptions.sameSite, "strict");
+    assert.equal(cookieOptions.path, "/api");
+    assert.equal(cookieOptions.maxAge, SESSION_MAX_AGE_MS);
+    assert.equal(clearOptions.httpOnly, true);
+    assert.equal(clearOptions.secure, true);
+    assert.equal(clearOptions.sameSite, "strict");
+    assert.equal(clearOptions.path, "/api");
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  }
 });

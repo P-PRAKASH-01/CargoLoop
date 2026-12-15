@@ -22,6 +22,9 @@ npm run dev
 ```
 
 The API is available at `http://localhost:5000`; the web client is at `http://localhost:5173`.
+The browser uses an `HttpOnly`, `SameSite=Strict` session cookie, so deploy the
+client and API on the same site. Sessions expire after one hour; signing out
+invalidates all active sessions for that account.
 
 Public registration creates an operations agent account. To bootstrap the first
 administrator, set `ADMIN_NAME`, `ADMIN_EMAIL`, and a unique `ADMIN_PASSWORD` of
