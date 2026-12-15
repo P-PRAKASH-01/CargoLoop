@@ -10,6 +10,9 @@
     "build": "npm run build --workspace client",
     "test": "npm test --workspace server && npm test --workspace client"
   },
+  "engines": {
+    "node": ">=20"
+  },
   "devDependencies": {
     "concurrently": "^9.1.2"
   }
