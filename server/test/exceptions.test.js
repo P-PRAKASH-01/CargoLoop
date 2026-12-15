@@ -57,6 +57,25 @@ test("exception creation rejects invalid categories, priorities, IDs, empty desc
   }
 });
 
+test("exception creation accepts every supported category and priority at the description limit", () => {
+  for (const category of ["delay", "damage", "failed_delivery", "incorrect_address", "customs_hold"]) {
+    for (const priority of ["low", "medium", "high", "critical"]) {
+      assert.equal(parseExceptionCreateInput({
+        shipmentId,
+        category,
+        priority,
+        description: "x".repeat(2000)
+      }).category, category);
+    }
+  }
+  assert.throws(() => parseExceptionCreateInput({
+    shipmentId,
+    category: "delay",
+    priority: "low",
+    description: "x".repeat(2001)
+  }), { status: 400, code: "INVALID_INPUT" });
+});
+
 test("assignment requires a valid user ID and rejects additional mutable fields", () => {
   assert.deepEqual(parseAssignmentInput({ assignedTo: agentId }), { assignedTo: agentId });
   assert.throws(() => parseAssignmentInput({ assignedTo: "not-an-id" }), {
@@ -74,6 +93,11 @@ test("investigation notes are required and bounded", () => {
     note: "Contacted carrier"
   });
   assert.throws(() => parseInvestigationNoteInput({ note: "" }), {
+    status: 400,
+    code: "INVALID_INPUT"
+  });
+  assert.equal(parseInvestigationNoteInput({ note: "n".repeat(2000) }).note.length, 2000);
+  assert.throws(() => parseInvestigationNoteInput({ note: "n".repeat(2001) }), {
     status: 400,
     code: "INVALID_INPUT"
   });
@@ -100,6 +124,16 @@ test("resolution requires a corrective action and supports append-only reopen no
   assert.throws(() => parseResolutionInput({
     status: "resolved",
     note: "Fixed"
+  }), { status: 400, code: "INVALID_INPUT" });
+  assert.equal(parseResolutionInput({
+    status: "resolved",
+    note: "n".repeat(2000),
+    correctiveAction: "a".repeat(2000)
+  }).correctiveAction.length, 2000);
+  assert.throws(() => parseResolutionInput({
+    status: "resolved",
+    note: "Fixed",
+    correctiveAction: "a".repeat(2001)
   }), { status: 400, code: "INVALID_INPUT" });
 });
 
