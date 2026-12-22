@@ -25,11 +25,14 @@ export default function ExceptionFormPage() {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const loadOptions = async () => {
       try {
         const [shipmentResult, agentResult] = await Promise.all([
-          apiRequest("/shipments?limit=100"),
-          user.role === "admin" ? apiRequest("/users/agents") : Promise.resolve({ agents: [] })
+          apiRequest("/shipments?limit=100", { signal: controller.signal }),
+          user.role === "admin"
+            ? apiRequest("/users/agents", { signal: controller.signal })
+            : Promise.resolve({ agents: [] })
         ]);
         if (active) {
           setShipments(shipmentResult.shipments);
@@ -42,7 +45,10 @@ export default function ExceptionFormPage() {
       }
     };
     loadOptions();
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [user.role]);
 
   async function searchShipments() {

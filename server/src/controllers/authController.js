@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import bcrypt from "bcryptjs";
 import User from "../models/User.js";
 import {
   clearSessionCookie,
@@ -6,6 +8,13 @@ import {
 } from "../middleware/auth.js";
 import { httpError } from "../utils/httpError.js";
 import { parseLoginInput, parseRegistrationInput } from "../validation/auth.js";
+import { log } from "../utils/logger.js";
+
+let dummyPasswordHash;
+function verifyUnknownAccountPassword(password) {
+  dummyPasswordHash ??= bcrypt.hash(randomBytes(32).toString("hex"), 12);
+  return dummyPasswordHash.then((hash) => bcrypt.compare(password, hash));
+}
 
 function publicUser(user) {
   return {
@@ -33,8 +42,12 @@ export async function register(req, res) {
 export async function login(req, res) {
   const { email, password } = parseLoginInput(req.body);
   const user = await User.findOne({ email }).select("+passwordHash +sessionVersion");
+  const passwordMatches = user
+    ? await user.verifyPassword(password)
+    : await verifyUnknownAccountPassword(password);
 
-  if (!user || !(await user.verifyPassword(password))) {
+  if (!user || !passwordMatches) {
+    log("warn", "auth.login_failed", { requestId: req.requestId });
     throw httpError(401, "INVALID_CREDENTIALS", "Email or password is incorrect");
   }
   const token = createAccessToken(user.id, user.sessionVersion);

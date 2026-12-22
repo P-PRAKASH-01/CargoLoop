@@ -38,7 +38,19 @@ const shipmentSchema = new mongoose.Schema(
     destination: { type: String, required: true, trim: true, maxlength: 100 },
     senderName: { type: String, required: true, trim: true, maxlength: 100 },
     recipientName: { type: String, required: true, trim: true, maxlength: 100 },
+    recipientPhone: { type: String, trim: true, maxlength: 30, default: "" },
     expectedDelivery: { type: Date, default: null },
+    deliveredAt: { type: Date, default: null },
+    customer: { type: mongoose.Schema.Types.ObjectId, ref: "Customer", default: null, index: true },
+    order: { type: mongoose.Schema.Types.ObjectId, ref: "Order", default: null, index: true },
+    dispatch: { type: mongoose.Schema.Types.ObjectId, ref: "Dispatch", default: null, index: true },
+    serviceLevel: {
+      type: String,
+      enum: ["standard", "express", "priority"],
+      default: "standard",
+      required: true
+    },
+    weightKg: { type: Number, min: 0, max: 100000, default: null },
     status: {
       type: String,
       enum: ["created", "picked_up", "in_transit", "out_for_delivery", "delayed", "delivered", "cancelled"],
@@ -47,6 +59,40 @@ const shipmentSchema = new mongoose.Schema(
     },
     milestones: { type: [milestoneSchema], default: [] },
     activityLog: { type: [activitySchema], default: [] },
+    destinationGeofence: {
+      type: new mongoose.Schema(
+        {
+          center: {
+            type: {
+              type: String,
+              enum: ["Point"],
+              required: true
+            },
+            coordinates: {
+              type: [Number],
+              required: true
+            }
+          },
+          radiusMeters: { type: Number, min: 50, max: 50000, default: 500 },
+          enteredAt: { type: Date, default: null }
+        },
+        { _id: false }
+      ),
+      default: undefined
+    },
+    deliveryOtp: {
+      type: new mongoose.Schema(
+        {
+          codeHash: { type: String, select: false },
+          expiresAt: { type: Date, default: null },
+          attempts: { type: Number, min: 0, default: 0 },
+          verifiedAt: { type: Date, default: null },
+          sentAt: { type: Date, default: null }
+        },
+        { _id: false }
+      ),
+      default: undefined
+    },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true }
   },
   { timestamps: true, optimisticConcurrency: true }
@@ -60,6 +106,10 @@ shipmentSchema.pre("validate", function generateTrackingNumber() {
 
 shipmentSchema.index({ status: 1, createdAt: -1 });
 shipmentSchema.index({ createdAt: -1 });
+shipmentSchema.index({ expectedDelivery: 1, status: 1 });
+shipmentSchema.index({ customer: 1, createdAt: -1 });
+shipmentSchema.index({ dispatch: 1, status: 1 });
+shipmentSchema.index({ "destinationGeofence.center": "2dsphere" }, { sparse: true });
 shipmentSchema.index(
   {
     origin: "text",

@@ -9,11 +9,11 @@ function AuthLayout({ title, subtitle, children, footer }) {
         <div className="absolute -right-32 -top-32 h-96 w-96 rounded-full border border-cyan-300/10" />
         <div className="absolute -right-16 -top-16 h-64 w-64 rounded-full border border-cyan-300/10" />
         <div className="relative flex items-center gap-3">
-          <div className="grid h-11 w-11 place-items-center rounded-xl bg-cyan-400 text-xl font-black text-slate-950">C</div>
+          <div className="grid h-11 w-11 place-items-center rounded-xl bg-orange-500 text-xl font-black text-white">C</div>
           <span className="text-xl font-bold tracking-tight">CargoLoop</span>
         </div>
         <div className="relative max-w-xl pb-16">
-          <p className="mb-5 text-xs font-bold uppercase tracking-[0.2em] text-cyan-300">Logistics operations</p>
+          <p className="mb-5 text-xs font-bold uppercase tracking-[0.2em] text-orange-400">Logistics Control Tower</p>
           <h1 className="text-5xl font-semibold leading-tight tracking-tight">
             Keep every shipment moving.
           </h1>
@@ -21,7 +21,9 @@ function AuthLayout({ title, subtitle, children, footer }) {
             Track progress, coordinate exceptions, and give your operations team a clear path to resolution.
           </p>
         </div>
-        <p className="relative text-xs text-slate-500">CargoLoop · Shipment operations platform</p>
+        <p className="relative text-xs text-slate-500">
+          CargoLoop · Shipment operations platform · <Link className="font-semibold text-orange-400 hover:text-orange-300" to="/track">Public Tracking Portal →</Link>
+        </p>
       </section>
       <section className="flex items-center justify-center px-5 py-10 sm:px-8">
         <div className="w-full max-w-md">
@@ -30,7 +32,7 @@ function AuthLayout({ title, subtitle, children, footer }) {
             <span className="ml-3 text-lg font-bold text-slate-900">CargoLoop</span>
           </div>
           <div className="mb-8">
-            <p className="mb-2 text-xs font-bold uppercase tracking-[0.18em] text-cyan-700">Operations workspace</p>
+            <p className="mb-2 text-xs font-bold uppercase tracking-[0.18em] text-orange-600">Operations workspace</p>
             <h2 className="text-3xl font-semibold tracking-tight text-slate-900">{title}</h2>
             <p className="mt-2 text-sm leading-6 text-slate-500">{subtitle}</p>
           </div>
@@ -85,7 +87,7 @@ export function LoginPage() {
     <AuthLayout
       title="Welcome back"
       subtitle="Sign in to monitor shipments and manage delivery exceptions."
-      footer={<>New to CargoLoop? <Link className="font-semibold text-cyan-800 hover:text-cyan-950" to="/register">Create an agent account</Link></>}
+      footer={<>New to CargoLoop? <Link className="font-semibold text-orange-700 hover:text-orange-900" to="/register">Create an agent account</Link> · <Link className="font-semibold text-slate-700 hover:text-slate-900" to="/track">Track a shipment</Link></>}
     >
       <form className="space-y-5" onSubmit={handleSubmit}>
         {(error || sessionError) && <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error || sessionError}</p>}

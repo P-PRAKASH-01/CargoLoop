@@ -13,7 +13,7 @@ function getJwtSecret() {
   return secret;
 }
 
-function readCookie(header, name) {
+export function readCookie(header, name) {
   for (const part of (header || "").split(";")) {
     const separator = part.indexOf("=");
     if (separator < 0) continue;
@@ -22,6 +22,36 @@ function readCookie(header, name) {
     }
   }
   return undefined;
+}
+
+export async function verifyAccessToken(token) {
+  if (!token) {
+    throw httpError(401, "UNAUTHENTICATED", "Authentication is required");
+  }
+
+  let claims;
+  try {
+    claims = jwt.verify(token, getJwtSecret(), {
+      algorithms: ["HS256"],
+      issuer: "cargoloop"
+    });
+  } catch (error) {
+    if (error.status) {
+      throw error;
+    }
+    throw httpError(401, "UNAUTHENTICATED", "Invalid or expired token");
+  }
+
+  if (typeof claims === "string" || !claims.sub || !Number.isInteger(claims.sessionVersion)) {
+    throw httpError(401, "UNAUTHENTICATED", "Invalid or expired token");
+  }
+
+  const user = await User.findById(claims.sub).select("_id name email role +sessionVersion");
+  if (!user || !sessionVersionMatches(claims.sessionVersion, user.sessionVersion)) {
+    throw httpError(401, "UNAUTHENTICATED", "Invalid or expired token");
+  }
+
+  return user;
 }
 
 export function getAccessTokenFromRequest(req) {
@@ -65,26 +95,10 @@ export async function authenticate(req, res, next) {
   }
 
   try {
-    const claims = jwt.verify(token, getJwtSecret(), {
-      algorithms: ["HS256"],
-      issuer: "cargoloop"
-    });
-    if (typeof claims === "string" || !claims.sub || !Number.isInteger(claims.sessionVersion)) {
-      return next(httpError(401, "UNAUTHENTICATED", "Invalid or expired token"));
-    }
-
-    const user = await User.findById(claims.sub).select("_id name email role +sessionVersion");
-    if (!user || !sessionVersionMatches(claims.sessionVersion, user.sessionVersion)) {
-      return next(httpError(401, "UNAUTHENTICATED", "Invalid or expired token"));
-    }
-
-    req.user = user;
+    req.user = await verifyAccessToken(token);
     return next();
   } catch (error) {
-    if (error.status) {
-      return next(error);
-    }
-    return next(httpError(401, "UNAUTHENTICATED", "Invalid or expired token"));
+    return next(error);
   }
 }
 

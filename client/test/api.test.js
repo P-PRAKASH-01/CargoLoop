@@ -29,11 +29,44 @@ test("API client sends JSON with cookie credentials", async () => {
     const [url, options] = globalThis.fetch.lastCall;
     assert.equal(url, "/api/shipments");
     assert.equal(options.credentials, "include");
+    assert.match(options.headers.get("X-Request-Id"), /^[0-9a-f-]{36}$/i);
     assert.equal(options.headers.get("Content-Type"), "application/json");
     assert.equal(options.body, JSON.stringify({ origin: "Mumbai" }));
     assert.deepEqual(data, { id: "shipment-1" });
   } finally {
     mocks.restore();
+  }
+});
+
+test("API client retries transient GET failures but not aborted requests", async () => {
+  const previousFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response("unavailable", { status: 503 })
+      : new Response(JSON.stringify({ success: true, data: { ready: true } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+  };
+  try {
+    assert.deepEqual(await apiRequest("/health"), { ready: true });
+    assert.equal(calls, 2);
+
+    calls = 0;
+    const controller = new AbortController();
+    globalThis.fetch = async () => {
+      calls += 1;
+      controller.abort();
+      throw new DOMException("Aborted", "AbortError");
+    };
+    await assert.rejects(apiRequest("/health", { signal: controller.signal }), {
+      name: "AbortError"
+    });
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = previousFetch;
   }
 });
 

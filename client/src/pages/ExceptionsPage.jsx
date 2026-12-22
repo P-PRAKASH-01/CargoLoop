@@ -37,6 +37,7 @@ export default function ExceptionsPage() {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const params = new URLSearchParams({ page: String(page), limit: "20" });
     if (status) params.set("status", status);
     if (category) params.set("category", category);
@@ -44,7 +45,7 @@ export default function ExceptionsPage() {
     setLoading(true);
     setError("");
 
-    apiRequest(`/exceptions?${params}`)
+    apiRequest(`/exceptions?${params}`, { signal: controller.signal })
       .then(({ exceptions: results, pagination: pageInfo }) => {
         if (active) {
           setExceptions(results);
@@ -58,7 +59,10 @@ export default function ExceptionsPage() {
         if (active) setLoading(false);
       });
 
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [page, status, category, priority]);
 
   function setFilter(setter, value) {

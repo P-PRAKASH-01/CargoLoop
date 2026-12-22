@@ -24,7 +24,8 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     setUnauthorizedHandler(clearLocalSession);
     let active = true;
-    apiRequest("/auth/me")
+    const controller = new AbortController();
+    apiRequest("/auth/me", { signal: controller.signal })
       .then(({ user: currentUser }) => {
         if (active) {
           setUser(currentUser);
@@ -42,6 +43,7 @@ export function AuthProvider({ children }) {
 
     return () => {
       active = false;
+      controller.abort();
       setUnauthorizedHandler(() => {});
     };
   }, [clearLocalSession]);

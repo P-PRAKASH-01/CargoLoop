@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext.jsx";
+import ShipmentStepper from "../components/ui/ShipmentStepper.jsx";
+import StatusBadge from "../components/ui/StatusBadge.jsx";
 import { apiRequest } from "../lib/api.js";
 import {
   formatShipmentDate,
@@ -12,26 +14,43 @@ export default function ShipmentDetailPage() {
   const { id } = useParams();
   const { user } = useAuth();
   const [shipment, setShipment] = useState(null);
+  const [pod, setPod] = useState(null);
   const [status, setStatus] = useState("");
   const [description, setDescription] = useState("");
   const [location, setLocation] = useState("");
+  const [podRecipient, setPodRecipient] = useState("");
+  const [podCondition, setPodCondition] = useState("intact");
+  const [podLocation, setPodLocation] = useState("");
+  const [podSignatureRef, setPodSignatureRef] = useState("");
+  const [podNotes, setPodNotes] = useState("");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
   const loadShipment = useCallback(async () => {
-    const { shipment: result } = await apiRequest(`/shipments/${id}`);
+    const [{ shipment: result }, podResult] = await Promise.all([
+      apiRequest(`/shipments/${id}`),
+      apiRequest(`/shipments/${id}/pod`)
+    ]);
     setShipment(result);
+    setPod(podResult.pod);
   }, [id]);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError("");
-    apiRequest(`/shipments/${id}`)
-      .then(({ shipment: result }) => {
-        if (active) setShipment(result);
+    Promise.all([
+      apiRequest(`/shipments/${id}`, { signal: controller.signal }),
+      apiRequest(`/shipments/${id}/pod`, { signal: controller.signal })
+    ])
+      .then(([{ shipment: result }, podResult]) => {
+        if (active) {
+          setShipment(result);
+          setPod(podResult.pod);
+        }
       })
       .catch((requestError) => {
         if (active) setError(requestError.message);
@@ -39,7 +58,10 @@ export default function ShipmentDetailPage() {
       .finally(() => {
         if (active) setLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [id]);
 
   const availableStatuses = shipment ? SHIPMENT_TRANSITIONS[shipment.status] || [] : [];
@@ -62,6 +84,31 @@ export default function ShipmentDetailPage() {
       setDescription("");
       setLocation("");
       setNotice("Tracking milestone recorded.");
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handlePodSubmit(event) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError("");
+    setNotice("");
+    try {
+      await apiRequest(`/shipments/${id}/pod`, {
+        method: "POST",
+        body: {
+          recipientName: podRecipient,
+          condition: podCondition,
+          ...(podLocation.trim() ? { deliveryLocation: podLocation.trim() } : {}),
+          ...(podSignatureRef.trim() ? { signatureRef: podSignatureRef.trim() } : {}),
+          ...(podNotes.trim() ? { notes: podNotes.trim() } : {})
+        }
+      });
+      await loadShipment();
+      setNotice("Proof of Delivery recorded.");
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -96,6 +143,34 @@ export default function ShipmentDetailPage() {
 
       {error && <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error}</p>}
       {notice && <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800" role="status">{notice}</p>}
+
+      <ShipmentStepper status={shipment.status} />
+
+      {(shipment.customer || shipment.order || shipment.dispatch) && (
+        <section className="grid gap-4 sm:grid-cols-3">
+          {shipment.customer && (
+            <Link className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-orange-300" to={`/customers/${shipment.customer._id}`}>
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Customer Account</p>
+              <p className="mt-1 font-semibold text-slate-900">{shipment.customer.companyName}</p>
+              <p className="mt-0.5 font-mono text-xs text-orange-700">{shipment.customer.customerCode}</p>
+            </Link>
+          )}
+          {shipment.order && (
+            <Link className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-orange-300" to={`/orders/${shipment.order._id}`}>
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Fulfillment Order</p>
+              <p className="mt-1 font-mono font-semibold text-slate-900">{shipment.order.orderNumber}</p>
+              <p className="mt-0.5 text-xs text-slate-500 capitalize">{shipment.order.status.replace("_", " ")}</p>
+            </Link>
+          )}
+          {shipment.dispatch && (
+            <Link className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-orange-300" to="/dispatch">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Assigned Dispatch</p>
+              <p className="mt-1 font-mono font-semibold text-slate-900">{shipment.dispatch.dispatchCode}</p>
+              <p className="mt-0.5 text-xs text-slate-500">{shipment.dispatch.routeLabel}</p>
+            </Link>
+          )}
+        </section>
+      )}
 
       <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {[
@@ -173,6 +248,75 @@ export default function ShipmentDetailPage() {
           )}
         </section>
       </div>
+
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm md:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-[0.16em] text-orange-600">Delivery verification</p>
+            <h2 className="mt-1 text-xl font-semibold text-slate-900">Proof of Delivery (POD)</h2>
+          </div>
+          {pod && <StatusBadge value={pod.condition} />}
+        </div>
+
+        {pod ? (
+          <div className="mt-4 space-y-3 text-sm text-slate-700">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div>
+                <p className="text-xs text-slate-400">Received by</p>
+                <p className="font-semibold">{pod.recipientName}</p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-400">Delivered at</p>
+                <p className="font-semibold">{formatShipmentDate(pod.deliveredAt)}</p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-400">Signature / Ref</p>
+                <p className="font-mono text-xs">{pod.signatureRef || "—"}</p>
+              </div>
+            </div>
+            {pod.notes && <p className="rounded-lg bg-slate-50 p-3 text-slate-600">{pod.notes}</p>}
+            {pod.condition !== "intact" && (
+              <Link className="inline-flex rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700" to="/exceptions/new">
+                Report {pod.condition} delivery exception →
+              </Link>
+            )}
+          </div>
+        ) : ["in_transit", "out_for_delivery", "delayed", "delivered"].includes(shipment.status) ? (
+          <form className="mt-5 grid gap-4 md:grid-cols-2" onSubmit={handlePodSubmit}>
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-600">Recipient name</span>
+              <input className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" required value={podRecipient} onChange={(e) => setPodRecipient(e.target.value)} />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-600">Delivery condition</span>
+              <select className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm" value={podCondition} onChange={(e) => setPodCondition(e.target.value)}>
+                <option value="intact">Intact</option>
+                <option value="partial">Partial</option>
+                <option value="damaged">Damaged</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-600">Delivery location</span>
+              <input className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" value={podLocation} onChange={(e) => setPodLocation(e.target.value)} />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-600">Signature / confirmation ref</span>
+              <input className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" value={podSignatureRef} onChange={(e) => setPodSignatureRef(e.target.value)} />
+            </label>
+            <label className="block md:col-span-2">
+              <span className="mb-1.5 block text-xs font-semibold text-slate-600">Delivery notes</span>
+              <textarea className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" rows={2} value={podNotes} onChange={(e) => setPodNotes(e.target.value)} />
+            </label>
+            <div className="md:col-span-2">
+              <button className="rounded-lg bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-700 disabled:opacity-60" disabled={submitting} type="submit">
+                {submitting ? "Recording…" : "Record Proof of Delivery"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <p className="mt-4 text-sm text-slate-500">Proof of Delivery becomes available once the shipment is in transit or out for delivery.</p>
+        )}
+      </section>
     </div>
   );
 }

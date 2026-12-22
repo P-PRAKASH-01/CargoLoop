@@ -7,14 +7,26 @@
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "seed:admin": "node scripts/seedAdmin.js",
+    "seed:demo": "node scripts/seedDemo.js",
+    "migrate:phase9": "node scripts/migratePhase9.js",
     "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20.19.0"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
     "cors": "^2.8.5",
     "dotenv": "^16.5.0",
     "express": "^5.1.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "^8.15.1"
+    "mongoose": "^9.13.6",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^12.0.0",
+    "socket.io-client": "^4.8.4"
   }
 }

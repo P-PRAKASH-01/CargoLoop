@@ -24,13 +24,15 @@ export default function ShipmentFormPage() {
   const navigate = useNavigate();
   const [form, setForm] = useState(emptyForm);
   const [loading, setLoading] = useState(isEditing);
+  const [loadError, setLoadError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (!isEditing) return undefined;
     let active = true;
-    apiRequest(`/shipments/${id}`)
+    const controller = new AbortController();
+    apiRequest(`/shipments/${id}`, { signal: controller.signal })
       .then(({ shipment }) => {
         if (active) {
           setForm({
@@ -43,12 +45,15 @@ export default function ShipmentFormPage() {
         }
       })
       .catch((requestError) => {
-        if (active) setError(requestError.message);
+        if (active) setLoadError(requestError.message);
       })
       .finally(() => {
         if (active) setLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [id, isEditing]);
 
   function updateField(event) {
@@ -79,11 +84,11 @@ export default function ShipmentFormPage() {
   if (loading) {
     return <p className="py-12 text-center text-sm text-slate-500">Loading shipment details…</p>;
   }
-  if (isEditing && error) {
+  if (isEditing && loadError) {
     return (
       <div className="space-y-4">
-        <Link className="text-sm font-medium text-cyan-800 hover:text-cyan-950" to={`/shipments/${id}`}>← Back to shipment</Link>
-        <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error}</p>
+        <Link className="text-sm font-medium text-orange-700 hover:text-orange-900" to={`/shipments/${id}`}>← Back to shipment</Link>
+        <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{loadError}</p>
       </div>
     );
   }

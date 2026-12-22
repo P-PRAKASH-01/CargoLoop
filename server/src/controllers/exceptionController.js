@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import Shipment from "../models/Shipment.js";
 import ShipmentException from "../models/ShipmentException.js";
 import User from "../models/User.js";
+import { recordAudit } from "../utils/audit.js";
 import { httpError } from "../utils/httpError.js";
 import {
   assertExceptionTransition,
@@ -159,6 +160,12 @@ export async function createException(req, res) {
   }
   recordActivity(exception, req.user, "exception.created", `${input.category} (${input.priority})`);
   await exception.save();
+  await recordAudit(req, {
+    action: "exception.created",
+    entityType: "exception",
+    entityId: exception._id,
+    summary: `Reported ${input.category} (${input.priority}) on ${shipment.trackingNumber}`
+  });
   await exception.populate([
     { path: "shipment", select: "trackingNumber origin destination status" },
     { path: "assignedTo", select: "name email role" },
@@ -176,6 +183,12 @@ export async function assignException(req, res) {
   exception.assignmentHistory.push({ assignedTo: agent._id, assignedBy: req.user._id });
   recordActivity(exception, req.user, "exception.assigned", `Assigned to ${agent._id}`);
   await exception.save();
+  await recordAudit(req, {
+    action: "exception.assigned",
+    entityType: "exception",
+    entityId: exception._id,
+    summary: `Assigned exception to agent ${agent._id}`
+  });
   await exception.populate([
     { path: "shipment", select: "trackingNumber origin destination status" },
     { path: "assignedTo", select: "name email role" },
@@ -195,6 +208,12 @@ export async function addInvestigationNote(req, res) {
   exception.investigationNotes.push({ note, author: req.user._id, occurredAt: new Date() });
   recordActivity(exception, req.user, "exception.note_added");
   await exception.save();
+  await recordAudit(req, {
+    action: "exception.note_added",
+    entityType: "exception",
+    entityId: exception._id,
+    summary: "Added investigation note to exception"
+  });
   await exception.populate([
     { path: "investigationNotes.author", select: "name email" },
     { path: "statusHistory.actor", select: "name email" }
@@ -226,6 +245,12 @@ export async function updateExceptionStatus(req, res) {
   }
   recordActivity(exception, req.user, `exception.${input.status}`, input.note);
   await exception.save();
+  await recordAudit(req, {
+    action: `exception.${input.status}`,
+    entityType: "exception",
+    entityId: exception._id,
+    summary: `Exception transitioned from ${previousStatus} to ${input.status}`
+  });
   await exception.populate([
     { path: "statusHistory.actor", select: "name email" },
     { path: "assignedTo", select: "name email role" },

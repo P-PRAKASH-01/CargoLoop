@@ -1,4 +1,5 @@
 import { httpError } from "../utils/httpError.js";
+import { validateObjectIdField } from "../utils/validation.js";
 
 const shipmentStatuses = new Set([
   "created",
@@ -48,9 +49,20 @@ function parseIsoDate(value, field) {
   return date;
 }
 
+const serviceLevels = new Set(["standard", "express", "priority"]);
+
 function parseMetadata(body, { partial = false } = {}) {
   requireObject(body);
-  const allowedFields = new Set([...Object.keys(createFields), "expectedDelivery"]);
+  const allowedFields = new Set([
+    ...Object.keys(createFields),
+    "recipientPhone",
+    "expectedDelivery",
+    "customerId",
+    "orderId",
+    "serviceLevel",
+    "weightKg",
+    "destinationGeofence"
+  ]);
   const unknownFields = Object.keys(body).filter((key) => !allowedFields.has(key));
   if (unknownFields.length) {
     throw httpError(400, "INVALID_INPUT", `Unsupported field: ${unknownFields[0]}`);
@@ -72,6 +84,20 @@ function parseMetadata(body, { partial = false } = {}) {
     result[field] = value;
   }
 
+  if (Object.hasOwn(body, "recipientPhone")) {
+    if (body.recipientPhone === null || body.recipientPhone === "") {
+      result.recipientPhone = "";
+    } else if (typeof body.recipientPhone === "string") {
+      const phone = body.recipientPhone.trim();
+      if (phone.length > 30) {
+        throw httpError(400, "INVALID_INPUT", "recipientPhone must be no more than 30 characters");
+      }
+      result.recipientPhone = phone;
+    } else {
+      throw httpError(400, "INVALID_INPUT", "recipientPhone must be a string");
+    }
+  }
+
   if (Object.hasOwn(body, "expectedDelivery")) {
     if (partial && body.expectedDelivery === null) {
       result.expectedDelivery = null;
@@ -80,6 +106,64 @@ function parseMetadata(body, { partial = false } = {}) {
     }
   } else if (!partial) {
     result.expectedDelivery = undefined;
+  }
+
+  if (Object.hasOwn(body, "serviceLevel")) {
+    if (!serviceLevels.has(body.serviceLevel)) {
+      throw httpError(400, "INVALID_INPUT", "Invalid serviceLevel");
+    }
+    result.serviceLevel = body.serviceLevel;
+  }
+
+  if (Object.hasOwn(body, "weightKg")) {
+    if (body.weightKg === null) {
+      result.weightKg = null;
+    } else {
+      const weight = Number(body.weightKg);
+      if (!Number.isFinite(weight) || weight < 0 || weight > 100000) {
+        throw httpError(400, "INVALID_INPUT", "weightKg must be between 0 and 100000");
+      }
+      result.weightKg = weight;
+    }
+  }
+
+  if (Object.hasOwn(body, "customerId") && body.customerId !== null && body.customerId !== "") {
+    result.customer = validateObjectIdField(body.customerId, "customerId");
+  } else if (partial && body.customerId === null) {
+    result.customer = null;
+  }
+
+  if (Object.hasOwn(body, "orderId") && body.orderId !== null && body.orderId !== "") {
+    result.order = validateObjectIdField(body.orderId, "orderId");
+  } else if (partial && body.orderId === null) {
+    result.order = null;
+  }
+
+  if (Object.hasOwn(body, "destinationGeofence")) {
+    if (body.destinationGeofence === null) {
+      result.destinationGeofence = undefined;
+    } else {
+      requireObject(body.destinationGeofence);
+      const lat = Number(body.destinationGeofence.latitude);
+      const lng = Number(body.destinationGeofence.longitude);
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+        throw httpError(400, "INVALID_INPUT", "destinationGeofence.latitude must be between -90 and 90");
+      }
+      if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+        throw httpError(400, "INVALID_INPUT", "destinationGeofence.longitude must be between -180 and 180");
+      }
+      const radius = body.destinationGeofence.radiusMeters === undefined
+        ? 500
+        : Number(body.destinationGeofence.radiusMeters);
+      if (!Number.isFinite(radius) || radius < 50 || radius > 50000) {
+        throw httpError(400, "INVALID_INPUT", "destinationGeofence.radiusMeters must be between 50 and 50000");
+      }
+      result.destinationGeofence = {
+        center: { type: "Point", coordinates: [lng, lat] },
+        radiusMeters: Math.round(radius),
+        enteredAt: null
+      };
+    }
   }
 
   if (partial && Object.keys(result).length === 0) {

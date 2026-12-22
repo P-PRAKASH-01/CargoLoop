@@ -1,6 +1,8 @@
-import "dotenv/config";
 import { connectDatabase } from "../src/config/db.js";
+import { loadEnvironment } from "../src/config/env.js";
 import User from "../src/models/User.js";
+
+loadEnvironment();
 
 async function seedAdmin() {
   const name = process.env.ADMIN_NAME;

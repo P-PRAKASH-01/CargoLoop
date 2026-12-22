@@ -1,8 +1,14 @@
 node_modules/
 dist/
 coverage/
+uploads/
+server/uploads/
+traccar/data/
+traccar/logs/
 .env
 .env.*
 !.env.example
 *.log
 .DS_Store
+.vscode/
+.idea/

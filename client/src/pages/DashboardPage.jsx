@@ -1,23 +1,22 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { useAuth } from "../auth/AuthContext.jsx";
+import AlertBanner from "../components/ui/AlertBanner.jsx";
+import PageHeader from "../components/ui/PageHeader.jsx";
+import StatusBadge from "../components/ui/StatusBadge.jsx";
 import { apiRequest } from "../lib/api.js";
-
-const cards = [
-  { key: "totalShipments", label: "Total shipments", note: "Registered consignments", color: "bg-slate-900", mark: "S" },
-  { key: "activeShipments", label: "Active shipments", note: "Currently in progress", color: "bg-blue-600", mark: "A" },
-  { key: "delayedShipments", label: "Delayed shipments", note: "Need delivery attention", color: "bg-amber-500", mark: "!" },
-  { key: "openExceptions", label: "Open exceptions", note: "Require investigation", color: "bg-rose-600", mark: "E" },
-  { key: "resolvedExceptions", label: "Resolved exceptions", note: "Resolution recorded", color: "bg-emerald-600", mark: "✓" }
-];
+import { formatShipmentDate } from "../shipments/shipmentUtils.js";
 
 export default function DashboardPage() {
+  const { user } = useAuth();
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let active = true;
-    apiRequest("/dashboard")
+    const controller = new AbortController();
+    apiRequest("/dashboard", { signal: controller.signal })
       .then((data) => {
         if (active) setStats(data);
       })
@@ -27,59 +26,137 @@ export default function DashboardPage() {
       .finally(() => {
         if (active) setLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, []);
+
+  const ct = stats?.controlTower;
+  const kpis = [
+    { label: "Active shipments", value: stats?.activeShipments, note: `${stats?.totalShipments ?? 0} total registered`, accent: "border-l-slate-800" },
+    { label: "Delayed / Overdue", value: stats?.delayedShipments, note: `${ct?.overdueShipments ?? 0} past expected date`, accent: "border-l-amber-500" },
+    { label: "Open exceptions", value: stats?.openExceptions, note: `${stats?.resolvedExceptions ?? 0} resolved`, accent: "border-l-rose-600" },
+    { label: "Active dispatches", value: ct?.activeDispatches, note: `${ct?.unassignedShipments ?? 0} unassigned shipments`, accent: "border-l-orange-500" },
+    { label: "Fleet available", value: ct ? `${ct.availableVehicles}/${ct.totalVehicles}` : undefined, note: `${ct?.availableDrivers ?? 0} drivers ready`, accent: "border-l-emerald-600" },
+    { label: "Delivered today", value: ct?.deliveredToday, note: "UTC daily completions", accent: "border-l-blue-600" }
+  ];
 
   return (
     <div className="space-y-7">
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div>
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-cyan-700">Operations overview</p>
-          <h1 className="mt-2 text-3xl font-semibold tracking-tight text-slate-900">Good to see you</h1>
-          <p className="mt-1 text-sm text-slate-500">A live view of shipment movement and exception resolution.</p>
-        </div>
-        <div className="flex gap-2">
-          <Link className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50" to="/exceptions">Review exceptions</Link>
-          <Link className="rounded-lg bg-[#122138] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1b304d]" to="/shipments">View shipments</Link>
-        </div>
-      </div>
+      <PageHeader
+        eyebrow="Control Tower"
+        title="Logistics Command Center"
+        subtitle="Live database-backed overview of shipments, fleet readiness, and active exceptions."
+        actions={
+          <>
+            <Link className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50" to="/operations">
+              Live operations
+            </Link>
+            <Link className="rounded-lg bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-700" to="/dispatch">
+              Dispatch board
+            </Link>
+          </>
+        }
+      />
 
-      {error && <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error}</p>}
-      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-        {cards.map((card) => (
-          <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" key={card.key}>
-            <div className="flex items-start justify-between gap-3">
-              <p className="text-sm font-medium text-slate-500">{card.label}</p>
-              <span className={`grid h-8 w-8 place-items-center rounded-lg text-xs font-bold text-white ${card.color}`} aria-hidden="true">{card.mark}</span>
-            </div>
-            <p className="mt-5 text-3xl font-semibold tracking-tight text-slate-900">
-              {loading ? <span className="inline-block h-9 w-12 animate-pulse rounded bg-slate-100" /> : stats?.[card.key] ?? "—"}
+      <AlertBanner variant="error">{error}</AlertBanner>
+
+      <section className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm">
+        <span className="px-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Quick actions</span>
+        {user.role === "admin" && (
+          <>
+            <Link className="rounded-lg bg-[#0f172a] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800" to="/shipments/new">
+              + Register shipment
+            </Link>
+            <Link className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" to="/orders">
+              + New order
+            </Link>
+          </>
+        )}
+        <Link className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" to="/exceptions/new">
+          + Report exception
+        </Link>
+        <Link className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50" to="/track">
+          Public tracker ↗
+        </Link>
+      </section>
+
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+        {kpis.map((card) => (
+          <article className={`rounded-2xl border border-slate-200 border-l-4 ${card.accent} bg-white p-4 shadow-sm`} key={card.label}>
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{card.label}</p>
+            <p className="mt-3 text-2xl font-bold tracking-tight text-slate-900 tabular-nums">
+              {loading ? <span className="inline-block h-8 w-12 animate-pulse rounded bg-slate-100" /> : card.value ?? "—"}
             </p>
             <p className="mt-1 text-xs text-slate-400">{card.note}</p>
           </article>
         ))}
       </section>
 
-      <section className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
-        <article className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-cyan-700">Keep operations moving</p>
-          <h2 className="mt-2 text-xl font-semibold text-slate-900">Respond to exceptions early</h2>
-          <p className="mt-2 max-w-xl text-sm leading-6 text-slate-500">
-            Review the open queue, document investigations, and keep every corrective action attached to its shipment history.
-          </p>
-          <Link className="mt-5 inline-flex items-center gap-2 text-sm font-semibold text-cyan-800 hover:text-cyan-950" to="/exceptions">
-            Open exception queue <span aria-hidden="true">→</span>
-          </Link>
-        </article>
-        <article className="rounded-2xl border border-slate-200 bg-[#101c2d] p-6 text-white shadow-sm">
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-cyan-300">Reporting</p>
-          <h2 className="mt-2 text-xl font-semibold">Understand delivery performance</h2>
-          <p className="mt-2 text-sm leading-6 text-slate-400">Compare shipment status, exception types, and average time to resolve.</p>
-          <Link className="mt-5 inline-flex items-center gap-2 text-sm font-semibold text-cyan-300 hover:text-cyan-100" to="/reports">
-            View reports <span aria-hidden="true">→</span>
-          </Link>
-        </article>
-      </section>
+      <div className="grid gap-6 lg:grid-cols-2">
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-orange-600">Attention required</p>
+              <h2 className="mt-1 text-lg font-semibold text-slate-900">At-risk & delayed shipments</h2>
+            </div>
+            <Link className="text-xs font-semibold text-orange-700 hover:text-orange-900" to="/shipments">
+              View all →
+            </Link>
+          </div>
+          {loading ? (
+            <div className="mt-4 h-32 animate-pulse rounded-xl bg-slate-50" />
+          ) : (ct?.atRiskQueue || []).length === 0 ? (
+            <p className="mt-5 text-sm text-slate-500">No delayed or overdue shipments in the queue.</p>
+          ) : (
+            <ul className="mt-4 divide-y divide-slate-100">
+              {ct.atRiskQueue.map((item) => (
+                <li className="flex items-center justify-between gap-3 py-3 text-sm" key={item._id}>
+                  <div className="min-w-0">
+                    <Link className="font-mono text-xs font-semibold text-orange-700 hover:text-orange-900" to={`/shipments/${item._id}`}>
+                      {item.trackingNumber}
+                    </Link>
+                    <p className="truncate text-xs text-slate-500">{item.origin} → {item.destination}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="text-xs text-slate-400">{formatShipmentDate(item.expectedDelivery)}</span>
+                    <StatusBadge value={item.status} />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-orange-600">Activity stream</p>
+              <h2 className="mt-1 text-lg font-semibold text-slate-900">Recent operational events</h2>
+            </div>
+            <Link className="text-xs font-semibold text-orange-700 hover:text-orange-900" to="/exceptions">
+              Exception queue →
+            </Link>
+          </div>
+          {loading ? (
+            <div className="mt-4 h-32 animate-pulse rounded-xl bg-slate-50" />
+          ) : (ct?.recentActivity || []).length === 0 ? (
+            <p className="mt-5 text-sm text-slate-500">No operational events recorded yet.</p>
+          ) : (
+            <ul className="mt-4 divide-y divide-slate-100">
+              {ct.recentActivity.map((entry) => (
+                <li className="py-3 text-sm" key={entry._id}>
+                  <p className="font-medium text-slate-800">{entry.summary}</p>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    {entry.actor?.name || "System"} · {new Date(entry.occurredAt).toLocaleString()}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

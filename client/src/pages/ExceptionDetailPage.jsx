@@ -48,11 +48,14 @@ export default function ExceptionDetailPage() {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError("");
     Promise.all([
-      apiRequest(`/exceptions/${id}`),
-      user.role === "admin" ? apiRequest("/users/agents") : Promise.resolve({ agents: [] })
+      apiRequest(`/exceptions/${id}`, { signal: controller.signal }),
+      user.role === "admin"
+        ? apiRequest("/users/agents", { signal: controller.signal })
+        : Promise.resolve({ agents: [] })
     ])
       .then(([exceptionResult, agentResult]) => {
         if (active) {
@@ -67,7 +70,10 @@ export default function ExceptionDetailPage() {
       .finally(() => {
         if (active) setLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [id, user.role]);
 
   const mayManage = user.role === "admin" || (exception && isAssignedTo(exception, user));
