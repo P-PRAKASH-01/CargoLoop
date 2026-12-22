@@ -4,6 +4,7 @@ import Shipment from "../models/Shipment.js";
 import { emitGeofenceEntered } from "../realtime/socket.js";
 import { logError } from "./logger.js";
 import { issueShipmentOtp } from "./otp.js";
+import { withOptionalTransaction } from "./transaction.js";
 
 const EARTH_RADIUS_METERS = 6_371_000;
 const AUTO_TRANSITION_FROM = new Set(["in_transit", "delayed"]);
@@ -25,14 +26,15 @@ export function distanceMetersBetween(lat1, lng1, lat2, lng2) {
 
 /**
  * Evaluates active in-progress dispatches for a vehicle against shipment destination
- * geofences, recording idempotent arrival events and transitioning eligible shipments.
+ * geofences, recording idempotent/recoverable arrival events and transitioning eligible shipments.
  */
 export async function evaluateVehicleGeofences({
   vehicle,
   latitude,
   longitude,
   recordedAt,
-  accuracyMeters
+  accuracyMeters,
+  sendSms
 }) {
   const dispatches = await Dispatch.find({ vehicle: vehicle._id, status: "in_progress" })
     .select("_id dispatchCode shipments createdBy")
@@ -79,25 +81,6 @@ export async function evaluateVehicleGeofences({
     const dispatch = dispatchByShipment.get(String(shipment._id));
     if (!dispatch) continue;
 
-    try {
-      await GeofenceEvent.create({
-        vehicle: vehicle._id,
-        dispatch: dispatch._id,
-        shipment: shipment._id,
-        eventType: "entered",
-        location: { type: "Point", coordinates: [longitude, latitude] },
-        distanceMeters,
-        occurredAt: recordedAt
-      });
-    } catch (error) {
-      if (error?.code === 11000) {
-        continue;
-      }
-      logError("geofence.event_create_failed", error, { shipmentId: String(shipment._id) });
-      continue;
-    }
-
-    shipment.destinationGeofence.enteredAt = recordedAt;
     let statusTransitioned = false;
     if (AUTO_TRANSITION_FROM.has(shipment.status)) {
       const actorId = dispatch.createdBy || shipment.createdBy;
@@ -115,11 +98,36 @@ export async function evaluateVehicleGeofences({
         details: `Auto-transitioned to out_for_delivery (${distanceMeters}m from destination)`,
         occurredAt: recordedAt
       });
-      await issueShipmentOtp(shipment);
+      await issueShipmentOtp(shipment, sendSms ? { sendSms } : undefined);
       statusTransitioned = true;
     }
 
-    await shipment.save();
+    shipment.destinationGeofence.enteredAt = recordedAt;
+
+    try {
+      await withOptionalTransaction(async (session) => {
+        const sessionOpts = session ? { session } : {};
+        await GeofenceEvent.findOneAndUpdate(
+          { shipment: shipment._id, eventType: "entered" },
+          {
+            $setOnInsert: {
+              vehicle: vehicle._id,
+              dispatch: dispatch._id,
+              shipment: shipment._id,
+              eventType: "entered",
+              location: { type: "Point", coordinates: [longitude, latitude] },
+              distanceMeters,
+              occurredAt: recordedAt
+            }
+          },
+          { upsert: true, returnDocument: "after", ...sessionOpts }
+        );
+        await shipment.save(sessionOpts);
+      });
+    } catch (error) {
+      logError("geofence.arrival_persist_failed", error, { shipmentId: String(shipment._id) });
+      continue;
+    }
 
     const payload = {
       shipmentId: String(shipment._id),
@@ -132,6 +140,7 @@ export async function evaluateVehicleGeofences({
       distanceMeters,
       status: shipment.status,
       statusTransitioned,
+      otpStatus: shipment.deliveryOtp?.status || "not_required",
       occurredAt: recordedAt.toISOString()
     };
 

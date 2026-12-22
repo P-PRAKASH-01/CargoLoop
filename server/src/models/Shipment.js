@@ -83,11 +83,18 @@ const shipmentSchema = new mongoose.Schema(
     deliveryOtp: {
       type: new mongoose.Schema(
         {
+          required: { type: Boolean, default: false },
+          status: {
+            type: String,
+            enum: ["not_required", "pending_send", "sent", "send_failed", "verified"],
+            default: "not_required"
+          },
           codeHash: { type: String, select: false },
           expiresAt: { type: Date, default: null },
           attempts: { type: Number, min: 0, default: 0 },
           verifiedAt: { type: Date, default: null },
-          sentAt: { type: Date, default: null }
+          sentAt: { type: Date, default: null },
+          lastErrorCode: { type: String, default: null }
         },
         { _id: false }
       ),

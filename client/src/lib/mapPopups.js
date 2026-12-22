@@ -21,6 +21,16 @@ export function buildPopupElement(title, lines = [], doc = globalThis.document) 
   return container;
 }
 
+/**
+ * Builds a DOM span element for Leaflet tooltips using textContent exclusively
+ * so untrusted vehicle/shipment strings can never be parsed as HTML.
+ */
+export function buildTooltipElement(text, doc = globalThis.document) {
+  const span = doc.createElement("span");
+  span.textContent = String(text ?? "");
+  return span;
+}
+
 export function buildVehiclePopupLines(vehicle, { stale = false } = {}) {
   const speedText = vehicle.lastSpeedKmh !== undefined && vehicle.lastSpeedKmh !== null
     ? `${vehicle.lastSpeedKmh} km/h`

@@ -131,9 +131,9 @@ export default function DriverPodPage() {
     <div className="mx-auto max-w-2xl space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <PageHeader
-          eyebrow="Field Delivery"
+          eyebrow="Agent / Admin Delivery Console"
           title="Driver Delivery & POD"
-          subtitle="Verify client delivery OTP and capture photo proof at drop-off."
+          subtitle="Operations-authenticated POD verification: verify client OTP and capture photo proof."
         />
         <button
           type="button"

@@ -4,9 +4,38 @@ import { sendDeliveryOtpSms } from "./sms.js";
 export const OTP_TTL_MS = 10 * 60 * 1000;
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 export const MAX_OTP_ATTEMPTS = 5;
+export const RECIPIENT_OTP_WINDOW_MS = 15 * 60 * 1000;
+export const RECIPIENT_OTP_MAX_PER_WINDOW = 5;
+
+const recipientWindowMap = new Map();
 
 function getOtpSecret() {
   return process.env.JWT_SECRET || "cargoloop-dev-otp-secret";
+}
+
+function normalizePhoneKey(phone) {
+  return String(phone || "").replace(/[^\d+]/g, "");
+}
+
+export function consumeRecipientOtpQuota(phone, nowMs = Date.now()) {
+  const key = normalizePhoneKey(phone);
+  if (!key) return { allowed: false, retryAfterSeconds: 0 };
+
+  const cutoff = nowMs - RECIPIENT_OTP_WINDOW_MS;
+  const recent = (recipientWindowMap.get(key) || []).filter((ts) => ts > cutoff);
+  if (recent.length >= RECIPIENT_OTP_MAX_PER_WINDOW) {
+    const oldest = recent[0];
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + RECIPIENT_OTP_WINDOW_MS - nowMs) / 1000));
+    recipientWindowMap.set(key, recent);
+    return { allowed: false, retryAfterSeconds };
+  }
+  recent.push(nowMs);
+  recipientWindowMap.set(key, recent);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+export function resetRecipientOtpQuota() {
+  recipientWindowMap.clear();
 }
 
 export function hashDeliveryOtp(code) {
@@ -31,16 +60,10 @@ export function verifyDeliveryOtpCode(providedCode, expectedHash) {
   return timingSafeEqual(a, b);
 }
 
-export function getOtpCooldownRemainingSeconds(shipment, nowMs = Date.now()) {
-  const sentAt = shipment?.deliveryOtp?.sentAt ? new Date(shipment.deliveryOtp.sentAt).valueOf() : 0;
-  if (!sentAt) return 0;
-  const remainingMs = sentAt + OTP_RESEND_COOLDOWN_MS - nowMs;
-  return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
-}
-
 /**
  * Generates and dispatches a fresh 10-minute delivery OTP when recipientPhone is set.
- * Only replaces shipment.deliveryOtp if the SMS provider accepted the message.
+ * Marks deliveryOtp.required = true even if SMS delivery fails so POD cannot silently
+ * bypass OTP verification.
  */
 export async function issueShipmentOtp(shipment, { sendSms = sendDeliveryOtpSms } = {}) {
   if (!shipment.recipientPhone) {
@@ -53,6 +76,27 @@ export async function issueShipmentOtp(shipment, { sendSms = sendDeliveryOtpSms 
     };
   }
 
+  const quota = consumeRecipientOtpQuota(shipment.recipientPhone);
+  if (!quota.allowed) {
+    shipment.deliveryOtp = {
+      required: true,
+      status: "send_failed",
+      codeHash: null,
+      expiresAt: null,
+      attempts: 0,
+      verifiedAt: null,
+      sentAt: shipment.deliveryOtp?.sentAt || null,
+      lastErrorCode: "OTP_RECIPIENT_RATE_LIMITED"
+    };
+    return {
+      sent: false,
+      provider: "rate_limit",
+      isMock: false,
+      errorCode: "OTP_RECIPIENT_RATE_LIMITED",
+      expiresAt: null
+    };
+  }
+
   const { code, codeHash, expiresAt } = generateDeliveryOtp();
   const smsResult = await sendSms({
     phone: shipment.recipientPhone,
@@ -61,6 +105,16 @@ export async function issueShipmentOtp(shipment, { sendSms = sendDeliveryOtpSms 
   });
 
   if (!smsResult.delivered) {
+    shipment.deliveryOtp = {
+      required: true,
+      status: "send_failed",
+      codeHash: null,
+      expiresAt: null,
+      attempts: 0,
+      verifiedAt: null,
+      sentAt: new Date(),
+      lastErrorCode: smsResult.errorCode || "SMS_DELIVERY_FAILED"
+    };
     return {
       sent: false,
       provider: smsResult.provider,
@@ -71,11 +125,14 @@ export async function issueShipmentOtp(shipment, { sendSms = sendDeliveryOtpSms 
   }
 
   shipment.deliveryOtp = {
+    required: true,
+    status: "sent",
     codeHash,
     expiresAt,
     attempts: 0,
     verifiedAt: null,
-    sentAt: new Date()
+    sentAt: new Date(),
+    lastErrorCode: null
   };
 
   return {

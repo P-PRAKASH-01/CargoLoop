@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildGeofencePopupLines, buildPopupElement, buildVehiclePopupLines } from "../src/lib/mapPopups.js";
+import {
+  buildGeofencePopupLines,
+  buildPopupElement,
+  buildTooltipElement,
+  buildVehiclePopupLines
+} from "../src/lib/mapPopups.js";
 
 function createMockDocument() {
   return {
@@ -38,6 +43,11 @@ test("buildPopupElement renders untrusted XSS payloads strictly via textContent 
   assert.equal(el.children[0].textContent, xssTitle);
   assert.equal(el.children[1].tagName, "DIV");
   assert.equal(el.children[1].textContent, xssLine);
+
+  const tooltip = buildTooltipElement(xssTitle, doc);
+  assert.equal(tooltip.tagName, "SPAN");
+  assert.equal(tooltip.textContent, xssTitle);
+  assert.equal(tooltip.children.length, 0);
 });
 
 test("buildVehiclePopupLines and buildGeofencePopupLines distinguish live vs stale GPS", () => {

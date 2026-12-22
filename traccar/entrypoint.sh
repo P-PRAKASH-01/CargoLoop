@@ -6,8 +6,32 @@ if [ -z "${TRACCAR_WEBHOOK_SECRET:-}" ]; then
   exit 1
 fi
 
-# Escape XML special characters before substituting into traccar.xml
-ESCAPED_SECRET=$(printf '%s' "$TRACCAR_WEBHOOK_SECRET" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g")
-sed "s|__TRACCAR_WEBHOOK_SECRET__|${ESCAPED_SECRET}|g" /opt/traccar/conf/traccar.xml.template > /opt/traccar/conf/traccar.xml
+# Escape XML special characters and substitute literally via awk ENVIRON (safe for \, |, /, &, $)
+ESCAPED_SECRET=$(awk '
+BEGIN {
+  s = ENVIRON["TRACCAR_WEBHOOK_SECRET"]
+  gsub(/&/, "\\&amp;", s)
+  gsub(/</, "\\&lt;", s)
+  gsub(/>/, "\\&gt;", s)
+  gsub(/"/, "\\&quot;", s)
+  gsub(/\047/, "\\&apos;", s)
+  printf "%s", s
+}')
+export ESCAPED_SECRET
+
+awk -v placeholder="__TRACCAR_WEBHOOK_SECRET__" '
+BEGIN {
+  secret = ENVIRON["ESCAPED_SECRET"]
+  plen = length(placeholder)
+}
+{
+  line = $0
+  out = ""
+  while ((idx = index(line, placeholder)) > 0) {
+    out = out substr(line, 1, idx - 1) secret
+    line = substr(line, idx + plen)
+  }
+  print out line
+}' /opt/traccar/conf/traccar.xml.template > /opt/traccar/conf/traccar.xml
 
 exec java -jar tracker-server.jar conf/traccar.xml

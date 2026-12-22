@@ -5,6 +5,7 @@ import { apiRequest } from "../../lib/api.js";
 import {
   buildGeofencePopupLines,
   buildPopupElement,
+  buildTooltipElement,
   buildVehiclePopupLines
 } from "../../lib/mapPopups.js";
 
@@ -98,7 +99,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
 
       const tooltipLabel = stale ? `${v.unitCode} (stale)` : String(v.unitCode || "");
       marker
-        .bindTooltip(tooltipLabel, { permanent: true, direction: "top", offset: [0, -8] })
+        .bindTooltip(buildTooltipElement(tooltipLabel), { permanent: true, direction: "top", offset: [0, -8] })
         .bindPopup(buildPopupElement(v.unitCode, buildVehiclePopupLines(v, { stale })));
 
       marker.on("click", async () => {

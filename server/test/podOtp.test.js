@@ -12,9 +12,12 @@ import ProofOfDelivery from "../src/models/ProofOfDelivery.js";
 import Shipment from "../src/models/Shipment.js";
 import User from "../src/models/User.js";
 import {
+  consumeRecipientOtpQuota,
   generateDeliveryOtp,
   hashDeliveryOtp,
   OTP_TTL_MS,
+  RECIPIENT_OTP_MAX_PER_WINDOW,
+  resetRecipientOtpQuota,
   verifyDeliveryOtpCode
 } from "../src/utils/otp.js";
 import { sendDeliveryOtpSms } from "../src/utils/sms.js";
@@ -46,6 +49,13 @@ test("sendDeliveryOtpSms never uses mock fallback in production and handles prov
   );
   assert.equal(failedProvider.delivered, false);
   assert.equal(failedProvider.errorCode, "SMS_DELIVERY_FAILED");
+
+  resetRecipientOtpQuota();
+  for (let i = 0; i < RECIPIENT_OTP_MAX_PER_WINDOW; i += 1) {
+    assert.equal(consumeRecipientOtpQuota("+919876543210").allowed, true);
+  }
+  assert.equal(consumeRecipientOtpQuota("+919876543210").allowed, false);
+  resetRecipientOtpQuota();
 });
 
 test("POD photo upload, OTP enforcement, attempt lockout, and delivery completion", async () => {
@@ -187,7 +197,7 @@ test("POD photo upload, OTP enforcement, attempt lockout, and delivery completio
     assert.equal(authPhotoGet.status, 200);
     assert.equal(authPhotoGet.headers.get("content-type"), "image/jpeg");
 
-    // 6. Send OTP endpoint works and enforces 60s resend cooldown
+    // 6. Atomic cooldown on concurrent OTP send requests
     const shipment2 = await Shipment.create({
       origin: "Delhi",
       destination: "Jaipur",
@@ -197,20 +207,20 @@ test("POD photo upload, OTP enforcement, attempt lockout, and delivery completio
       status: "in_transit",
       createdBy: agent._id
     });
-    const sendOtpRes = await fetch(`${origin}/api/shipments/${shipment2._id}/otp/send`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    assert.equal(sendOtpRes.status, 200);
-    assert.equal((await sendOtpRes.json()).data.sent, true);
-
-    const cooldownRes = await fetch(`${origin}/api/shipments/${shipment2._id}/otp/send`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    assert.equal(cooldownRes.status, 429);
-    assert.equal((await cooldownRes.json()).error.code, "OTP_COOLDOWN");
+    const [sendA, sendB] = await Promise.all([
+      fetch(`${origin}/api/shipments/${shipment2._id}/otp/send`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` }
+      }),
+      fetch(`${origin}/api/shipments/${shipment2._id}/otp/send`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` }
+      })
+    ]);
+    const statuses = [sendA.status, sendB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 429]);
   } finally {
+    resetRecipientOtpQuota();
     delete process.env.POD_UPLOAD_DIR;
     await rm(tempUploadDir, { recursive: true, force: true });
     await new Promise((resolve, reject) => {
