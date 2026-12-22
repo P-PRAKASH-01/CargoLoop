@@ -199,7 +199,7 @@ export async function recordProofOfDelivery(req, res) {
   let otpVerified = alreadyVerified;
 
   if (otpRequired && !alreadyVerified) {
-    if (!shipment.deliveryOtp?.codeHash || shipment.deliveryOtp?.status === "send_failed" || shipment.deliveryOtp?.status === "pending_send") {
+    if (!shipment.deliveryOtp?.codeHash || shipment.deliveryOtp?.status === "send_failed") {
       throw httpError(
         409,
         "OTP_DELIVERY_PENDING",

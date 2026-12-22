@@ -1,4 +1,4 @@
-import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import OtpQuota from "../models/OtpQuota.js";
 import { sendDeliveryOtpSms } from "./sms.js";
 
@@ -10,6 +10,33 @@ export const RECIPIENT_OTP_MAX_PER_WINDOW = 5;
 
 function getOtpSecret() {
   return process.env.JWT_SECRET || "cargoloop-dev-otp-secret";
+}
+
+function getOtpEncryptionKey() {
+  return createHash("sha256").update(getOtpSecret()).digest();
+}
+
+/**
+ * Encrypts an OTP code with AES-256-GCM for temporary durable outbox storage
+ * until SMS dispatch completes.
+ */
+export function encryptOtpForOutbox(code) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", getOtpEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(String(code), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("hex")}.${tag.toString("hex")}.${encrypted.toString("hex")}`;
+}
+
+export function decryptOtpFromOutbox(payload) {
+  const parts = String(payload || "").split(".");
+  if (parts.length !== 3) {
+    throw new Error("Invalid encrypted outbox OTP payload");
+  }
+  const [ivHex, tagHex, dataHex] = parts;
+  const decipher = createDecipheriv("aes-256-gcm", getOtpEncryptionKey(), Buffer.from(ivHex, "hex"));
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  return Buffer.concat([decipher.update(Buffer.from(dataHex, "hex")), decipher.final()]).toString("utf8");
 }
 
 export function normalizePhoneKey(phone) {

@@ -5,6 +5,7 @@ import { connectDatabase } from "./config/db.js";
 import { loadEnvironment, validateEnvironment } from "./config/env.js";
 import { closeSocketServer, initSocketServer } from "./realtime/socket.js";
 import { log, logError } from "./utils/logger.js";
+import { startOtpOutboxWorker, stopOtpOutboxWorker } from "./utils/otpOutboxWorker.js";
 
 loadEnvironment();
 
@@ -34,12 +35,14 @@ export async function start() {
   }
 
   log("info", "server.started", { port: config.port });
+  startOtpOutboxWorker();
   mongoose.connection.on("disconnected", () => log("warn", "database.disconnected"));
 
   let shuttingDown = false;
   const shutdown = (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopOtpOutboxWorker();
     log("info", "server.shutdown_started", { signal });
     const forceCloseTimer = setTimeout(() => {
       log("warn", "server.shutdown_forced", { signal });

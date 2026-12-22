@@ -3,7 +3,8 @@ import GeofenceEvent from "../models/GeofenceEvent.js";
 import Shipment from "../models/Shipment.js";
 import { emitGeofenceEntered } from "../realtime/socket.js";
 import { logError } from "./logger.js";
-import { consumeRecipientOtpQuota, generateDeliveryOtp } from "./otp.js";
+import { generateDeliveryOtp } from "./otp.js";
+import { enqueueGeofenceOtpJob, processPendingOtpJobs } from "./otpOutboxWorker.js";
 import { sendDeliveryOtpSms } from "./sms.js";
 import { withAcidTransaction } from "./transaction.js";
 
@@ -27,8 +28,9 @@ export function distanceMetersBetween(lat1, lng1, lat2, lng2) {
 
 /**
  * Evaluates active in-progress dispatches for a vehicle against shipment destination
- * geofences. Uses an outbox pattern: persists GeofenceEvent + Shipment transition +
- * pending OTP state BEFORE dispatching SMS so SMS is never sent for an uncommitted transition.
+ * geofences using a durable transactional outbox:
+ * 1. Persist GeofenceEvent + Shipment transition + OtpOutboxJob atomically.
+ * 2. Kick the outbox worker after commit to dispatch SMS with retry & lease recovery.
  */
 export async function evaluateVehicleGeofences({
   vehicle,
@@ -141,54 +143,26 @@ export async function evaluateVehicleGeofences({
           { upsert: true, returnDocument: "after", ...sessionOpts }
         );
         await shipment.save(sessionOpts);
+
+        if (pendingOtpCode && shipment.recipientPhone) {
+          await enqueueGeofenceOtpJob({
+            shipment,
+            otpCode: pendingOtpCode,
+            idempotencyKey: `geofence:${shipment._id}`,
+            session
+          });
+        }
       });
     } catch (error) {
       logError("geofence.arrival_persist_failed", error, { shipmentId: String(shipment._id) });
       continue;
     }
 
-    // Dispatch SMS only AFTER database persistence has committed
+    let otpStatus = shipment.deliveryOtp?.status || "not_required";
     if (pendingOtpCode && shipment.recipientPhone) {
-      const quota = await consumeRecipientOtpQuota(shipment.recipientPhone);
-      if (!quota.allowed) {
-        await Shipment.updateOne(
-          { _id: shipment._id },
-          {
-            $set: {
-              "deliveryOtp.status": "send_failed",
-              "deliveryOtp.codeHash": null,
-              "deliveryOtp.lastErrorCode": "OTP_RECIPIENT_RATE_LIMITED"
-            }
-          }
-        );
-        shipment.deliveryOtp.status = "send_failed";
-      } else {
-        const smsResult = await sendSms({
-          phone: shipment.recipientPhone,
-          trackingNumber: shipment.trackingNumber,
-          otp: pendingOtpCode
-        });
-        if (smsResult.delivered) {
-          const sentAt = new Date();
-          await Shipment.updateOne(
-            { _id: shipment._id },
-            { $set: { "deliveryOtp.status": "sent", "deliveryOtp.sentAt": sentAt } }
-          );
-          shipment.deliveryOtp.status = "sent";
-        } else {
-          await Shipment.updateOne(
-            { _id: shipment._id },
-            {
-              $set: {
-                "deliveryOtp.status": "send_failed",
-                "deliveryOtp.codeHash": null,
-                "deliveryOtp.lastErrorCode": smsResult.errorCode || "SMS_DELIVERY_FAILED"
-              }
-            }
-          );
-          shipment.deliveryOtp.status = "send_failed";
-        }
-      }
+      await processPendingOtpJobs({ sendSms, limit: 5 });
+      const refreshed = await Shipment.findById(shipment._id).select("deliveryOtp.status").lean();
+      otpStatus = refreshed?.deliveryOtp?.status || otpStatus;
     }
 
     const payload = {
@@ -202,7 +176,7 @@ export async function evaluateVehicleGeofences({
       distanceMeters,
       status: shipment.status,
       statusTransitioned,
-      otpStatus: shipment.deliveryOtp?.status || "not_required",
+      otpStatus,
       occurredAt: recordedAt.toISOString()
     };
 

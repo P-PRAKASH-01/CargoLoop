@@ -10,7 +10,7 @@
 
 - **Total findings audited & resolved:** **21 findings** (9 first-pass + 8 second-pass + 4 third-pass hardening findings).
 - **Severity distribution:** **4 × P1** (High), **17 × P2** (High reliability / Security / Accuracy), **0 × P0**, **0 × P3**.
-- **Current state:** All automated backend tests (**54/54**), frontend tests (**13/13**), and the Vite production build (**111 modules**) pass on `audit/security-remediation`. Live external integrations (Dockerized Traccar container, physical Teltonika/AIS-140 GPS hardware, and live MSG91 DLT SMS delivery) remain unverified in this environment and are documented in Section 5.
+- **Current state:** All automated backend tests (**55/55**), frontend tests (**13/13**), and the Vite production build (**111 modules**) pass on `audit/security-remediation`. Live external integrations (Dockerized Traccar container, physical Teltonika/AIS-140 GPS hardware, and live MSG91 DLT SMS delivery) remain unverified in this environment and are documented in Section 5.
 
 ---
 
@@ -119,10 +119,10 @@
 - **Affected Files:** `server/src/utils/transaction.js`, `server/src/controllers/podController.js`, `server/src/utils/geofence.js`, `server/test/podOtp.test.js`.
 - **Fix Implemented:** Renamed to `withAcidTransaction`, which requires a MongoDB replica set / `mongos` in `NODE_ENV=production` (`500 DATABASE_TRANSACTIONS_REQUIRED`) while permitting non-transactional fallback only in non-production dev/test.
 
-### `F3-03` — SMS Dispatched Before Geofence Database Persistence (`P2`)
-- **Root Cause:** `evaluateVehicleGeofences` called `issueShipmentOtp` (sending SMS) before `GeofenceEvent` and `shipment.save()` were committed.
-- **Affected Files:** `server/src/utils/geofence.js`.
-- **Fix Implemented:** Implemented an outbox pattern: `GeofenceEvent` + `Shipment` transition + `deliveryOtp.status = "pending_send"` are persisted first inside `withAcidTransaction`; SMS is dispatched only after the database write succeeds, then `deliveryOtp.status` is updated to `"sent"` or `"send_failed"`.
+### `F3-03` — SMS Dispatched Before Geofence Database Persistence & Durable Outbox Recovery (`P2`)
+- **Root Cause:** `evaluateVehicleGeofences` originally called `issueShipmentOtp` before `GeofenceEvent` and `shipment.save()` were committed, and persist-before-dispatch alone still lacked a durable worker to recover crashes between persistence, SMS dispatch, and status update.
+- **Affected Files:** `server/src/models/OtpOutboxJob.js`, `server/src/utils/otpOutboxWorker.js`, `server/src/utils/otp.js`, `server/src/utils/geofence.js`, `server/src/controllers/podController.js`, `server/src/server.js`, `server/scripts/migratePhase9.js`, `server/test/otpOutbox.test.js`.
+- **Fix Implemented:** Implemented a durable transactional outbox: `GeofenceEvent`, `Shipment` transition (`pending_send`), and `OtpOutboxJob` (AES-256-GCM encrypted OTP, unique `idempotencyKey`) are persisted together inside `withAcidTransaction`. A background worker (`startOtpOutboxWorker` / `processPendingOtpJobs`) claims pending or expired-lease `processing` jobs, retries with exponential backoff up to `maxAttempts`, clears `otpEncrypted` on completion/failure, and allows valid OTP verification even if `status` is still `pending_send` after a mid-flight crash.
 
 ### `F3-04` — Audit Report Finding Count Inconsistency (`P2`)
 - **Root Cause:** Previous report header claimed 17 findings while listing 10 combined sections.
@@ -135,7 +135,7 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Backend Unit & Integration Suite | `npm test --prefix server` | **54 / 54 passed** (`0` failed, `0` skipped) |
+| Backend Unit & Integration Suite | `npm test --prefix server` | **55 / 55 passed** (`0` failed, `0` skipped) |
 | Frontend Unit & XSS Suite | `npm test --prefix client` | **13 / 13 passed** (`0` failed, `0` skipped) |
 | Frontend Production Build | `npm run build --prefix client` | **Passed** (`111` modules transformed) |
 

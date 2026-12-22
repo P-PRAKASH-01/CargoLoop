@@ -237,7 +237,7 @@ test("Traccar ping inside destination geofence triggers idempotent arrival and s
       sendSms: async () => ({ provider: "msg91", delivered: false, errorCode: "SMS_DELIVERY_FAILED" })
     });
     assert.equal(recovered.length, 1);
-    assert.equal(recovered[0].otpStatus, "send_failed");
+    assert.equal(recovered[0].otpStatus, "pending_send");
 
     const podWithoutOtpRes = await fetch(`${origin}/api/shipments/${shipmentOtpFail._id}/pod`, {
       method: "POST",
@@ -250,8 +250,8 @@ test("Traccar ping inside destination geofence triggers idempotent arrival and s
         condition: "intact"
       })
     });
-    assert.equal(podWithoutOtpRes.status, 409);
-    assert.equal((await podWithoutOtpRes.json()).error.code, "OTP_DELIVERY_PENDING");
+    assert.equal(podWithoutOtpRes.status, 400);
+    assert.equal((await podWithoutOtpRes.json()).error.code, "OTP_REQUIRED");
   } finally {
     delete process.env.TRACCAR_WEBHOOK_SECRET;
     await closeSocketServer();
