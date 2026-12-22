@@ -74,6 +74,8 @@ export default function LiveOperationsPage() {
             lastSpeedKmh: update.speedKmh,
             lastHeading: update.heading,
             ignition: update.ignition,
+            positionSource: update.positionSource || "live_gps",
+            isStale: Boolean(update.isStale),
             lastTelemetryAt: update.recordedAt
           };
           const index = prev.findIndex((v) => v._id === update.vehicleId);

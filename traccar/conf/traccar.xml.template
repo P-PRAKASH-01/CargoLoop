@@ -13,5 +13,5 @@
   <entry key='forward.enable'>true</entry>
   <entry key='forward.url'>http://host.docker.internal:5000/api/telemetry/traccar</entry>
   <entry key='forward.json'>true</entry>
-  <entry key='forward.header'>X-Traccar-Secret: ${TRACCAR_WEBHOOK_SECRET}</entry>
+  <entry key='forward.header'>X-Traccar-Secret: __TRACCAR_WEBHOOK_SECRET__</entry>
 </properties>

@@ -90,7 +90,7 @@ export default function RouteMap({ routes = [], loading = false }) {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-4">
         <div>
           <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-orange-400">
-            Corridor & Truck Tracker
+            Estimated Corridor Position (from milestones — not live GPS)
           </p>
           <h2 className="mt-0.5 text-lg font-semibold text-white">
             Active Fleet & Shipment Routes ({filteredRoutes.length})

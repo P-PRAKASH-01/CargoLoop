@@ -1,7 +1,8 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { sendDeliveryOtpSms } from "./sms.js";
 
-const OTP_TTL_MS = 24 * 60 * 60 * 1000;
+export const OTP_TTL_MS = 10 * 60 * 1000;
+export const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 export const MAX_OTP_ATTEMPTS = 5;
 
 function getOtpSecret() {
@@ -30,38 +31,57 @@ export function verifyDeliveryOtpCode(providedCode, expectedHash) {
   return timingSafeEqual(a, b);
 }
 
+export function getOtpCooldownRemainingSeconds(shipment, nowMs = Date.now()) {
+  const sentAt = shipment?.deliveryOtp?.sentAt ? new Date(shipment.deliveryOtp.sentAt).valueOf() : 0;
+  if (!sentAt) return 0;
+  const remainingMs = sentAt + OTP_RESEND_COOLDOWN_MS - nowMs;
+  return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+}
+
 /**
- * Generates and attaches a fresh delivery OTP to a shipment and dispatches
- * it via SMS when recipientPhone is available.
+ * Generates and dispatches a fresh 10-minute delivery OTP when recipientPhone is set.
+ * Only replaces shipment.deliveryOtp if the SMS provider accepted the message.
  */
-export async function issueShipmentOtp(shipment) {
+export async function issueShipmentOtp(shipment, { sendSms = sendDeliveryOtpSms } = {}) {
   if (!shipment.recipientPhone) {
     return {
       sent: false,
       provider: "none",
+      isMock: false,
+      errorCode: "MISSING_RECIPIENT_PHONE",
       expiresAt: null
     };
   }
 
   const { code, codeHash, expiresAt } = generateDeliveryOtp();
-  const sentAt = new Date();
-  shipment.deliveryOtp = {
-    codeHash,
-    expiresAt,
-    attempts: 0,
-    verifiedAt: null,
-    sentAt
-  };
-
-  const smsResult = await sendDeliveryOtpSms({
+  const smsResult = await sendSms({
     phone: shipment.recipientPhone,
     trackingNumber: shipment.trackingNumber,
     otp: code
   });
 
+  if (!smsResult.delivered) {
+    return {
+      sent: false,
+      provider: smsResult.provider,
+      isMock: false,
+      errorCode: smsResult.errorCode || "SMS_DELIVERY_FAILED",
+      expiresAt: null
+    };
+  }
+
+  shipment.deliveryOtp = {
+    codeHash,
+    expiresAt,
+    attempts: 0,
+    verifiedAt: null,
+    sentAt: new Date()
+  };
+
   return {
-    sent: smsResult.delivered,
+    sent: true,
     provider: smsResult.provider,
+    isMock: Boolean(smsResult.isMock),
     expiresAt
   };
 }

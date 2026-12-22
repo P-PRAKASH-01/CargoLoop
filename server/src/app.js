@@ -17,7 +17,6 @@ import shipmentRoutes from "./routes/shipmentRoutes.js";
 import telemetryRoutes from "./routes/telemetryRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
 import { logError, requestObservability } from "./utils/logger.js";
-import { getPodUploadDir } from "./utils/storage.js";
 import mongoose from "mongoose";
 
 const app = express();
@@ -32,7 +31,6 @@ app.use(cors({
   credentials: true
 }));
 app.use(express.json({ limit: "1mb" }));
-app.use("/uploads/pod", express.static(getPodUploadDir()));
 
 app.get("/api/health", async (req, res) => {
   let databaseReady = false;

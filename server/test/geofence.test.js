@@ -121,6 +121,25 @@ test("Traccar ping inside destination geofence triggers idempotent arrival and s
     assert.equal(await GeofenceEvent.countDocuments(), 0);
     assert.equal((await Shipment.findById(shipment._id).lean()).status, "in_transit");
 
+    // 1b. Inaccurate ping inside radius (accuracy 2000m > 500m radius) must NOT trigger arrival
+    const inaccurateRes = await fetch(`${origin}/api/telemetry/traccar`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Traccar-Secret": "traccar-test-secret-1234"
+      },
+      body: JSON.stringify({
+        uniqueId: "TEL-920-GEO-01",
+        latitude: 19.077,
+        longitude: 72.878,
+        accuracy: 2000,
+        fixTime: new Date(Date.now() - 30_000).toISOString()
+      })
+    });
+    assert.equal(inaccurateRes.status, 200);
+    assert.deepEqual((await inaccurateRes.json()).data.geofenceEvents, []);
+    assert.equal(await GeofenceEvent.countDocuments(), 0);
+
     // 2. Ping inside 500m radius (~115m away)
     const geofencePromise = new Promise((resolve) => {
       socket.once("geofence:entered", resolve);

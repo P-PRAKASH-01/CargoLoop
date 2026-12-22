@@ -27,7 +27,13 @@ export function distanceMetersBetween(lat1, lng1, lat2, lng2) {
  * Evaluates active in-progress dispatches for a vehicle against shipment destination
  * geofences, recording idempotent arrival events and transitioning eligible shipments.
  */
-export async function evaluateVehicleGeofences({ vehicle, latitude, longitude, recordedAt }) {
+export async function evaluateVehicleGeofences({
+  vehicle,
+  latitude,
+  longitude,
+  recordedAt,
+  accuracyMeters
+}) {
   const dispatches = await Dispatch.find({ vehicle: vehicle._id, status: "in_progress" })
     .select("_id dispatchCode shipments createdBy")
     .lean();
@@ -61,6 +67,9 @@ export async function evaluateVehicleGeofences({ vehicle, latitude, longitude, r
 
     const [destLng, destLat] = coords;
     const radiusMeters = shipment.destinationGeofence.radiusMeters ?? 500;
+    if (Number.isFinite(accuracyMeters) && accuracyMeters > radiusMeters) {
+      continue;
+    }
     const distanceMeters = Math.round(distanceMetersBetween(latitude, longitude, destLat, destLng));
 
     if (distanceMeters > radiusMeters) {

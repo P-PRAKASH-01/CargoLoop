@@ -2,8 +2,13 @@ import ProofOfDelivery from "../models/ProofOfDelivery.js";
 import Shipment from "../models/Shipment.js";
 import { recordAudit } from "../utils/audit.js";
 import { httpError } from "../utils/httpError.js";
-import { issueShipmentOtp, MAX_OTP_ATTEMPTS, verifyDeliveryOtpCode } from "../utils/otp.js";
-import { savePodPhoto } from "../utils/storage.js";
+import {
+  getOtpCooldownRemainingSeconds,
+  issueShipmentOtp,
+  MAX_OTP_ATTEMPTS,
+  verifyDeliveryOtpCode
+} from "../utils/otp.js";
+import { readPodPhoto, savePodPhoto } from "../utils/storage.js";
 import { parseId } from "../utils/validation.js";
 import { parsePodInput } from "../validation/pod.js";
 
@@ -16,7 +21,7 @@ export async function getProofOfDelivery(req, res) {
     throw httpError(404, "SHIPMENT_NOT_FOUND", "Shipment not found");
   }
   const pod = await ProofOfDelivery.findOne({ shipment: shipmentId })
-    .populate("recordedBy", "name email")
+    .populate("recordedBy", "name email role")
     .lean();
   res.json({ success: true, data: { pod: pod || null } });
 }
@@ -34,11 +39,29 @@ export async function sendShipmentOtp(req, res) {
     throw httpError(400, "MISSING_RECIPIENT_PHONE", "Shipment has no recipientPhone configured for SMS OTP");
   }
 
+  const cooldownSeconds = getOtpCooldownRemainingSeconds(shipment);
+  if (cooldownSeconds > 0) {
+    throw httpError(
+      429,
+      "OTP_COOLDOWN",
+      `Please wait ${cooldownSeconds}s before requesting another delivery OTP`
+    );
+  }
+
   const result = await issueShipmentOtp(shipment);
+  if (!result.sent) {
+    const status = result.errorCode === "SMS_PROVIDER_UNCONFIGURED" ? 503 : 502;
+    throw httpError(
+      status,
+      result.errorCode || "SMS_DELIVERY_FAILED",
+      "Unable to dispatch delivery OTP via SMS provider"
+    );
+  }
+
   shipment.activityLog.push({
     actor: req.user._id,
     action: "shipment.otp_sent",
-    details: `Delivery OTP dispatched via ${result.provider}`,
+    details: `Delivery OTP dispatched via ${result.provider} (${req.user.role})`,
     occurredAt: new Date()
   });
   await shipment.save();
@@ -47,7 +70,8 @@ export async function sendShipmentOtp(req, res) {
     action: "shipment.otp_sent",
     entityType: "shipment",
     entityId: shipment._id,
-    summary: `Dispatched delivery OTP for ${shipment.trackingNumber}`
+    summary: `Dispatched delivery OTP for ${shipment.trackingNumber}`,
+    metadata: { provider: result.provider, isMock: result.isMock, actorRole: req.user.role }
   });
 
   res.status(200).json({
@@ -55,6 +79,7 @@ export async function sendShipmentOtp(req, res) {
     data: {
       sent: result.sent,
       provider: result.provider,
+      isMock: result.isMock,
       expiresAt: result.expiresAt
     }
   });
@@ -79,9 +104,22 @@ export async function uploadPodPhoto(req, res) {
   res.status(201).json({ success: true, data: { photoUrl } });
 }
 
+export async function getPodPhoto(req, res) {
+  const shipmentId = parseId(req.params.id, "Shipment");
+  const pod = await ProofOfDelivery.findOne({ shipment: shipmentId }).select("photoUrl").lean();
+  if (!pod || !pod.photoUrl) {
+    throw httpError(404, "POD_PHOTO_NOT_FOUND", "POD photo not found");
+  }
+
+  const { buffer, mimeType } = await readPodPhoto(pod.photoUrl);
+  res.setHeader("Content-Type", mimeType);
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  res.send(buffer);
+}
+
 export async function recordProofOfDelivery(req, res) {
   const shipmentId = parseId(req.params.id, "Shipment");
-  const shipment = await Shipment.findById(shipmentId).select("+deliveryOtp.codeHash");
+  let shipment = await Shipment.findById(shipmentId).select("+deliveryOtp.codeHash");
   if (!shipment) {
     throw httpError(404, "SHIPMENT_NOT_FOUND", "Shipment not found");
   }
@@ -112,11 +150,31 @@ export async function recordProofOfDelivery(req, res) {
       throw httpError(429, "OTP_LOCKED", "Maximum OTP verification attempts exceeded; resend OTP");
     }
     if (!verifyDeliveryOtpCode(otp, shipment.deliveryOtp.codeHash)) {
-      shipment.deliveryOtp.attempts = (shipment.deliveryOtp.attempts || 0) + 1;
-      await shipment.save();
+      await Shipment.updateOne(
+        { _id: shipment._id, "deliveryOtp.attempts": { $lt: MAX_OTP_ATTEMPTS } },
+        { $inc: { "deliveryOtp.attempts": 1 } }
+      );
       throw httpError(400, "INVALID_OTP", "Invalid delivery OTP");
     }
-    shipment.deliveryOtp.verifiedAt = new Date();
+
+    const claimed = await Shipment.findOneAndUpdate(
+      {
+        _id: shipment._id,
+        "deliveryOtp.verifiedAt": null,
+        "deliveryOtp.codeHash": shipment.deliveryOtp.codeHash
+      },
+      {
+        $set: {
+          "deliveryOtp.verifiedAt": new Date(),
+          "deliveryOtp.codeHash": null
+        }
+      },
+      { returnDocument: "after" }
+    );
+    if (!claimed) {
+      throw httpError(409, "OTP_ALREADY_USED", "Delivery OTP has already been verified or replaced");
+    }
+    shipment = claimed;
     otpVerified = true;
   } else if (shipment.deliveryOtp?.verifiedAt) {
     otpVerified = true;
@@ -126,7 +184,8 @@ export async function recordProofOfDelivery(req, res) {
     shipment: shipment._id,
     ...podInput,
     otpVerified,
-    recordedBy: req.user._id
+    recordedBy: req.user._id,
+    recordedByRole: req.user.role
   });
 
   if (shipment.status !== "delivered") {
@@ -146,18 +205,23 @@ export async function recordProofOfDelivery(req, res) {
   shipment.activityLog.push({
     actor: req.user._id,
     action: "shipment.pod_recorded",
-    details: `${podInput.recipientName} (${podInput.condition})${otpVerified ? " [OTP verified]" : ""}`,
+    details: `${podInput.recipientName} (${podInput.condition}) by ${req.user.role}${otpVerified ? " [OTP verified]" : ""}`,
     occurredAt: new Date()
   });
   await shipment.save();
 
-  await pod.populate("recordedBy", "name email");
+  await pod.populate("recordedBy", "name email role");
   await recordAudit(req, {
     action: "pod.recorded",
     entityType: "pod",
     entityId: pod._id,
     summary: `Recorded Proof of Delivery for ${shipment.trackingNumber} (${podInput.condition})`,
-    metadata: { shipmentId: shipment._id, condition: podInput.condition, otpVerified }
+    metadata: {
+      shipmentId: shipment._id,
+      condition: podInput.condition,
+      otpVerified,
+      actorRole: req.user.role
+    }
   });
 
   res.status(201).json({ success: true, data: { pod, shipment } });

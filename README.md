@@ -127,9 +127,9 @@ Required variables in `.env`:
 - `CLIENT_URL`: Browser origin (e.g., `http://localhost:5173`; must be `https://` in production)
 - `TRUST_PROXY`: Number of trusted reverse-proxy hops (`0` when directly exposed)
 - `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` (12+ chars): Used only by the initial admin seed script
-- `TRACCAR_WEBHOOK_SECRET` (optional in dev, 16+ bytes in production): Shared secret for `X-Traccar-Secret` on `POST /api/telemetry/traccar`
-- `MSG91_AUTH_KEY`, `MSG91_TEMPLATE_ID`, `MSG91_SENDER_ID` (optional): Enable live SMS OTP delivery via MSG91 (logs mock SMS in dev when unset)
-- `POD_STORAGE_DRIVER` (optional, default `local`): Photo proof storage mode (`uploads/pod/`)
+- `TRACCAR_WEBHOOK_SECRET` (required in production, 16+ random bytes): Shared secret for `X-Traccar-Secret` on `POST /api/telemetry/traccar` (injected into Traccar config at container startup via `traccar/entrypoint.sh`)
+- `MSG91_AUTH_KEY`, `MSG91_TEMPLATE_ID`, `MSG91_SENDER_ID` (required in production): Live 10-minute SMS OTP delivery via MSG91 (local dev/test uses explicit mock logging when unset; production fails closed)
+- `POD_UPLOAD_DIR` (optional): Local filesystem directory for authenticated POD photo storage (served via `GET /api/shipments/:id/pod/photo`, not public static files)
 
 ### 4. Initialize Indexes, Seed Admin & Optional Demo Data
 ```bash
