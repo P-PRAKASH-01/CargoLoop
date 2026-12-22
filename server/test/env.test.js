@@ -32,8 +32,12 @@ test("environment validation rejects missing database settings and unsafe JWT se
   }), /JWT_SECRET/);
 });
 
-test("production requires HTTPS client origin and valid proxy and port settings", () => {
-  const production = { ...validEnvironment, NODE_ENV: "production" };
+test("production requires HTTPS client origin, Traccar webhook secret, and valid proxy and port settings", () => {
+  const production = {
+    ...validEnvironment,
+    NODE_ENV: "production",
+    TRACCAR_WEBHOOK_SECRET: "prod-traccar-secret-16-bytes"
+  };
   assert.deepEqual(validateEnvironment({
     ...production,
     CLIENT_URL: "https://app.example.org/",
@@ -41,8 +45,13 @@ test("production requires HTTPS client origin and valid proxy and port settings"
   }), {
     port: 5000,
     clientOrigin: "https://app.example.org",
-    trustProxy: 1
+    trustProxy: 1,
+    traccarWebhookSecret: "prod-traccar-secret-16-bytes"
   });
+  assert.throws(() => validateEnvironment({
+    ...production,
+    TRACCAR_WEBHOOK_SECRET: ""
+  }), /TRACCAR_WEBHOOK_SECRET/);
   assert.throws(() => validateEnvironment({
     ...production,
     CLIENT_URL: "http://app.example.org"

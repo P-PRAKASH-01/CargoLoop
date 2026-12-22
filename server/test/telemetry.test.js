@@ -34,13 +34,22 @@ test("parseTraccarPayload normalizes native Traccar format and converts knots to
   assert.equal(parsed.recordedAt.toISOString(), "2026-12-22T05:00:00.000Z");
 });
 
-test("parseTraccarPayload rejects out-of-range coordinates and missing device id", () => {
+test("parseTraccarPayload rejects out-of-range coordinates, future timestamps, and missing device id", () => {
   assert.throws(
     () => parseTraccarPayload({ uniqueId: "DEV-1", latitude: 95, longitude: 72 }),
     { status: 400, code: "INVALID_INPUT" }
   );
   assert.throws(
     () => parseTraccarPayload({ latitude: 19, longitude: 72 }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
+  assert.throws(
+    () => parseTraccarPayload({
+      uniqueId: "DEV-1",
+      latitude: 19,
+      longitude: 72,
+      fixTime: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+    }),
     { status: 400, code: "INVALID_INPUT" }
   );
 });
@@ -51,6 +60,7 @@ test("Traccar webhook, telemetry endpoints, and authenticated Socket.IO broadcas
 
   const mongod = await MongoMemoryServer.create();
   await mongoose.connect(mongod.getUri());
+  await VehicleTelemetry.init();
 
   const httpServer = createServer(app);
   initSocketServer(httpServer, { clientOrigin: "http://localhost:5173" });
@@ -158,10 +168,59 @@ test("Traccar webhook, telemetry endpoints, and authenticated Socket.IO broadcas
     assert.equal(socketPayload.longitude, 72.8777);
     socket.close();
 
-    // 5. Verify DB state and REST query endpoints
+    // 5. Duplicate and out-of-order (stale) telemetry must not overwrite newer coordinates
+    const pingTime = new Date(Date.now() - 60_000).toISOString();
+    const newerRes = await fetch(`${origin}/api/telemetry/traccar`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Traccar-Secret": "traccar-test-secret-1234"
+      },
+      body: JSON.stringify({
+        uniqueId: "867530900000001",
+        latitude: 19.1,
+        longitude: 72.9,
+        fixTime: pingTime
+      })
+    });
+    assert.equal(newerRes.status, 200);
+
+    const dupRes = await fetch(`${origin}/api/telemetry/traccar`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Traccar-Secret": "traccar-test-secret-1234"
+      },
+      body: JSON.stringify({
+        uniqueId: "867530900000001",
+        latitude: 19.1,
+        longitude: 72.9,
+        fixTime: pingTime
+      })
+    });
+    assert.equal(dupRes.status, 200);
+    assert.equal((await dupRes.json()).data.duplicate, true);
+
+    const staleRes = await fetch(`${origin}/api/telemetry/traccar`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Traccar-Secret": "traccar-test-secret-1234"
+      },
+      body: JSON.stringify({
+        uniqueId: "867530900000001",
+        latitude: 18.5,
+        longitude: 73.8,
+        fixTime: new Date(Date.now() - 120_000).toISOString()
+      })
+    });
+    assert.equal(staleRes.status, 200);
+    assert.equal((await staleRes.json()).data.stale, true);
+
+    // 6. Verify DB state and REST query endpoints
     const updatedVehicle = await Vehicle.findById(vehicle._id).lean();
     assert.deepEqual(updatedVehicle.lastLocation.coordinates, [72.8777, 19.076]);
-    assert.equal(await VehicleTelemetry.countDocuments({ vehicle: vehicle._id }), 1);
+    assert.equal(await VehicleTelemetry.countDocuments({ vehicle: vehicle._id }), 3);
 
     const liveListRes = await fetch(`${origin}/api/telemetry/vehicles`, {
       headers: { Authorization: `Bearer ${token}` }
@@ -169,13 +228,15 @@ test("Traccar webhook, telemetry endpoints, and authenticated Socket.IO broadcas
     assert.equal(liveListRes.status, 200);
     const liveListBody = await liveListRes.json();
     assert.equal(liveListBody.data.vehicles.length, 1);
+    assert.equal(liveListBody.data.vehicles[0].positionSource, "live_gps");
+    assert.equal(liveListBody.data.vehicles[0].isStale, false);
 
     const historyRes = await fetch(`${origin}/api/telemetry/vehicles/${vehicle._id}/history`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     assert.equal(historyRes.status, 200);
     const historyBody = await historyRes.json();
-    assert.equal(historyBody.data.points.length, 1);
+    assert.equal(historyBody.data.points.length, 3);
   } finally {
     delete process.env.TRACCAR_WEBHOOK_SECRET;
     await closeSocketServer();

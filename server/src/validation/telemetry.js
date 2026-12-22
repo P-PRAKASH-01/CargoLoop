@@ -2,6 +2,7 @@ import { httpError } from "../utils/httpError.js";
 import { requireObject } from "../utils/validation.js";
 
 const KNOTS_TO_KMH = 1.852;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 /**
  * Normalizes both Traccar's native JSON forwarder format ({ position, device })
@@ -63,10 +64,23 @@ export function parseTraccarPayload(body) {
   const rawIgnition = position.attributes?.ignition ?? position.ignition;
   const ignition = typeof rawIgnition === "boolean" ? rawIgnition : undefined;
 
+  let accuracyMeters;
+  const rawAccuracy = position.accuracy ?? position.accuracyMeters;
+  if (rawAccuracy !== undefined && rawAccuracy !== null) {
+    const parsedAccuracy = Number(rawAccuracy);
+    if (!Number.isFinite(parsedAccuracy) || parsedAccuracy < 0) {
+      throw httpError(400, "INVALID_INPUT", "accuracy must be a non-negative number");
+    }
+    accuracyMeters = parsedAccuracy;
+  }
+
   const rawTimestamp = position.fixTime ?? position.deviceTime ?? position.recordedAt;
   const recordedAt = rawTimestamp ? new Date(rawTimestamp) : new Date();
   if (Number.isNaN(recordedAt.getTime())) {
     throw httpError(400, "INVALID_INPUT", "Invalid telemetry timestamp");
+  }
+  if (recordedAt.getTime() > Date.now() + MAX_FUTURE_SKEW_MS) {
+    throw httpError(400, "INVALID_INPUT", "Telemetry timestamp cannot be in the future");
   }
 
   return {
@@ -76,6 +90,7 @@ export function parseTraccarPayload(body) {
     speedKmh,
     heading,
     ignition,
+    accuracyMeters,
     recordedAt
   };
 }

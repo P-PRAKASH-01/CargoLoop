@@ -13,7 +13,7 @@ import Shipment from "../src/models/Shipment.js";
 import User from "../src/models/User.js";
 import Vehicle from "../src/models/Vehicle.js";
 import { closeSocketServer, initSocketServer } from "../src/realtime/socket.js";
-import { distanceMetersBetween } from "../src/utils/geofence.js";
+import { distanceMetersBetween, evaluateVehicleGeofences } from "../src/utils/geofence.js";
 
 test("distanceMetersBetween computes accurate great-circle distances", () => {
   assert.equal(distanceMetersBetween(19.076, 72.8777, 19.076, 72.8777), 0);
@@ -121,6 +121,25 @@ test("Traccar ping inside destination geofence triggers idempotent arrival and s
     assert.equal(await GeofenceEvent.countDocuments(), 0);
     assert.equal((await Shipment.findById(shipment._id).lean()).status, "in_transit");
 
+    // 1b. Inaccurate ping inside radius (accuracy 2000m > 500m radius) must NOT trigger arrival
+    const inaccurateRes = await fetch(`${origin}/api/telemetry/traccar`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Traccar-Secret": "traccar-test-secret-1234"
+      },
+      body: JSON.stringify({
+        uniqueId: "TEL-920-GEO-01",
+        latitude: 19.077,
+        longitude: 72.878,
+        accuracy: 2000,
+        fixTime: new Date(Date.now() - 30_000).toISOString()
+      })
+    });
+    assert.equal(inaccurateRes.status, 200);
+    assert.deepEqual((await inaccurateRes.json()).data.geofenceEvents, []);
+    assert.equal(await GeofenceEvent.countDocuments(), 0);
+
     // 2. Ping inside 500m radius (~115m away)
     const geofencePromise = new Promise((resolve) => {
       socket.once("geofence:entered", resolve);
@@ -180,6 +199,59 @@ test("Traccar ping inside destination geofence triggers idempotent arrival and s
     const eventsBody = await eventsRes.json();
     assert.equal(eventsBody.data.events.length, 1);
     assert.equal(eventsBody.data.events[0].shipment.trackingNumber, shipment.trackingNumber);
+
+    // 5. Geofence-triggered SMS failure must keep OTP required (never silently optional)
+    //    and pre-existing GeofenceEvent with enteredAt=null must recover cleanly
+    const shipmentOtpFail = await Shipment.create({
+      origin: "Pune",
+      destination: "Mumbai",
+      senderName: "Sender Fail",
+      recipientName: "Client Fail",
+      recipientPhone: "+919800000001",
+      status: "in_transit",
+      destinationGeofence: {
+        center: { type: "Point", coordinates: [72.8777, 19.076] },
+        radiusMeters: 500,
+        enteredAt: null
+      },
+      createdBy: user._id
+    });
+    dispatch.shipments.push(shipmentOtpFail._id);
+    await dispatch.save();
+
+    await GeofenceEvent.create({
+      vehicle: vehicle._id,
+      dispatch: dispatch._id,
+      shipment: shipmentOtpFail._id,
+      eventType: "entered",
+      location: { type: "Point", coordinates: [72.8778, 19.0761] },
+      distanceMeters: 20,
+      occurredAt: new Date()
+    });
+
+    const recovered = await evaluateVehicleGeofences({
+      vehicle,
+      latitude: 19.0761,
+      longitude: 72.8778,
+      recordedAt: new Date(),
+      sendSms: async () => ({ provider: "msg91", delivered: false, errorCode: "SMS_DELIVERY_FAILED" })
+    });
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0].otpStatus, "pending_send");
+
+    const podWithoutOtpRes = await fetch(`${origin}/api/shipments/${shipmentOtpFail._id}/pod`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        recipientName: "Client Fail",
+        condition: "intact"
+      })
+    });
+    assert.equal(podWithoutOtpRes.status, 400);
+    assert.equal((await podWithoutOtpRes.json()).error.code, "OTP_REQUIRED");
   } finally {
     delete process.env.TRACCAR_WEBHOOK_SECRET;
     await closeSocketServer();

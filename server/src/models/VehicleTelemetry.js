@@ -20,12 +20,14 @@ const vehicleTelemetrySchema = new mongoose.Schema(
     speedKmh: { type: Number, min: 0, default: 0 },
     heading: { type: Number, min: 0, max: 360 },
     ignition: { type: Boolean },
+    accuracyMeters: { type: Number, min: 0 },
+    isStale: { type: Boolean, default: false },
     recordedAt: { type: Date, required: true, default: Date.now }
   },
   { timestamps: false }
 );
 
-vehicleTelemetrySchema.index({ vehicle: 1, recordedAt: -1 });
+vehicleTelemetrySchema.index({ vehicle: 1, recordedAt: 1 }, { unique: true });
 vehicleTelemetrySchema.index({ location: "2dsphere" });
 vehicleTelemetrySchema.index({ recordedAt: 1 }, { expireAfterSeconds: TELEMETRY_TTL_SECONDS });
 

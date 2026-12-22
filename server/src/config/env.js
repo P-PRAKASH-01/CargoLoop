@@ -78,8 +78,14 @@ export function validateEnvironment(env = process.env) {
   const traccarWebhookSecret = typeof env.TRACCAR_WEBHOOK_SECRET === "string"
     ? env.TRACCAR_WEBHOOK_SECRET.trim()
     : "";
-  if (isProduction && traccarWebhookSecret && Buffer.byteLength(traccarWebhookSecret, "utf8") < 16) {
-    throw new Error("TRACCAR_WEBHOOK_SECRET must be at least 16 bytes in production");
+  if (
+    isProduction
+    && (
+      Buffer.byteLength(traccarWebhookSecret, "utf8") < 16
+      || /replace[-_ ]?with|change[-_ ]?me|changeme|example/i.test(traccarWebhookSecret)
+    )
+  ) {
+    throw new Error("TRACCAR_WEBHOOK_SECRET must be a random value of at least 16 bytes in production");
   }
 
   return {

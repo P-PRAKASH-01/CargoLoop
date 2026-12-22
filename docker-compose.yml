@@ -3,17 +3,22 @@ services:
     image: traccar/traccar:latest
     container_name: cargoloop-traccar
     restart: unless-stopped
+    environment:
+      TRACCAR_WEBHOOK_SECRET: ${TRACCAR_WEBHOOK_SECRET:?TRACCAR_WEBHOOK_SECRET must be set}
     ports:
       - "8082:8082"   # Traccar web UI & REST API
       - "5055:5055"   # OsmAnd protocol (mobile app / HTTP test pings)
       - "5027:5027"   # Teltonika FMC920 protocol
     volumes:
-      - ./traccar/conf/traccar.xml:/opt/traccar/conf/traccar.xml:ro
+      - ./traccar/conf/traccar.xml.template:/opt/traccar/conf/traccar.xml.template:ro
+      - ./traccar/entrypoint.sh:/opt/traccar/entrypoint.sh:ro
       - traccar_data:/opt/traccar/data
       - traccar_logs:/opt/traccar/logs
+    entrypoint: ["/bin/sh", "/opt/traccar/entrypoint.sh"]
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
 volumes:
   traccar_data:
   traccar_logs:
+  pod_uploads:

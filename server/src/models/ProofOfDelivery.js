@@ -21,7 +21,8 @@ const proofOfDeliverySchema = new mongoose.Schema(
     photoUrl: { type: String, trim: true, maxlength: 500, default: "" },
     otpVerified: { type: Boolean, default: false },
     notes: { type: String, trim: true, maxlength: 1000, default: "" },
-    recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true }
+    recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    recordedByRole: { type: String, enum: ["admin", "agent"], default: "agent" }
   },
   { timestamps: true }
 );
