@@ -11,7 +11,7 @@ import {
 } from "../utils/otp.js";
 import { sendDeliveryOtpSms } from "../utils/sms.js";
 import { readPodPhoto, savePodPhoto } from "../utils/storage.js";
-import { withOptionalTransaction } from "../utils/transaction.js";
+import { withAcidTransaction } from "../utils/transaction.js";
 import { parseId } from "../utils/validation.js";
 import { parsePodInput } from "../validation/pod.js";
 
@@ -42,7 +42,7 @@ export async function sendShipmentOtp(req, res) {
     throw httpError(400, "MISSING_RECIPIENT_PHONE", "Shipment has no recipientPhone configured for SMS OTP");
   }
 
-  const quota = consumeRecipientOtpQuota(existing.recipientPhone);
+  const quota = await consumeRecipientOtpQuota(existing.recipientPhone);
   if (!quota.allowed) {
     throw httpError(
       429,
@@ -225,7 +225,7 @@ export async function recordProofOfDelivery(req, res) {
     otpVerified = true;
   }
 
-  const { pod, updatedShipment } = await withOptionalTransaction(async (session) => {
+  const { pod, updatedShipment } = await withAcidTransaction(async (session) => {
     const sessionOpts = session ? { session } : {};
     let targetShipment = shipment;
 

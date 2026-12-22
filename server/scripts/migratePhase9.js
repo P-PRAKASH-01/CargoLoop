@@ -7,6 +7,7 @@ import Dispatch from "../src/models/Dispatch.js";
 import Driver from "../src/models/Driver.js";
 import GeofenceEvent from "../src/models/GeofenceEvent.js";
 import Order from "../src/models/Order.js";
+import OtpQuota from "../src/models/OtpQuota.js";
 import ProofOfDelivery from "../src/models/ProofOfDelivery.js";
 import Shipment from "../src/models/Shipment.js";
 import ShipmentException from "../src/models/ShipmentException.js";
@@ -30,6 +31,7 @@ async function migrate() {
     GeofenceEvent.init(),
     ShipmentException.init(),
     ProofOfDelivery.init(),
+    OtpQuota.init(),
     AuditLog.init()
   ]);
 

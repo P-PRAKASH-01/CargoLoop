@@ -8,9 +8,11 @@ import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import app from "../src/app.js";
 import { createAccessToken } from "../src/middleware/auth.js";
+import OtpQuota from "../src/models/OtpQuota.js";
 import ProofOfDelivery from "../src/models/ProofOfDelivery.js";
 import Shipment from "../src/models/Shipment.js";
 import User from "../src/models/User.js";
+import { withAcidTransaction } from "../src/utils/transaction.js";
 import {
   consumeRecipientOtpQuota,
   generateDeliveryOtp,
@@ -49,13 +51,6 @@ test("sendDeliveryOtpSms never uses mock fallback in production and handles prov
   );
   assert.equal(failedProvider.delivered, false);
   assert.equal(failedProvider.errorCode, "SMS_DELIVERY_FAILED");
-
-  resetRecipientOtpQuota();
-  for (let i = 0; i < RECIPIENT_OTP_MAX_PER_WINDOW; i += 1) {
-    assert.equal(consumeRecipientOtpQuota("+919876543210").allowed, true);
-  }
-  assert.equal(consumeRecipientOtpQuota("+919876543210").allowed, false);
-  resetRecipientOtpQuota();
 });
 
 test("POD photo upload, OTP enforcement, attempt lockout, and delivery completion", async () => {
@@ -65,6 +60,7 @@ test("POD photo upload, OTP enforcement, attempt lockout, and delivery completio
 
   const mongod = await MongoMemoryServer.create();
   await mongoose.connect(mongod.getUri());
+  await OtpQuota.init();
 
   const server = createServer(app);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -219,8 +215,21 @@ test("POD photo upload, OTP enforcement, attempt lockout, and delivery completio
     ]);
     const statuses = [sendA.status, sendB.status].sort((a, b) => a - b);
     assert.deepEqual(statuses, [200, 429]);
+
+    // 7. MongoDB-backed recipient OTP quota enforces limit across calls
+    await resetRecipientOtpQuota();
+    for (let i = 0; i < RECIPIENT_OTP_MAX_PER_WINDOW; i += 1) {
+      assert.equal((await consumeRecipientOtpQuota("+919876543210")).allowed, true);
+    }
+    assert.equal((await consumeRecipientOtpQuota("+919876543210")).allowed, false);
+
+    // 8. Production requires MongoDB replica set for ACID transactions
+    await assert.rejects(
+      () => withAcidTransaction(async () => "ok", { env: { NODE_ENV: "production" } }),
+      { status: 500, code: "DATABASE_TRANSACTIONS_REQUIRED" }
+    );
   } finally {
-    resetRecipientOtpQuota();
+    await resetRecipientOtpQuota();
     delete process.env.POD_UPLOAD_DIR;
     await rm(tempUploadDir, { recursive: true, force: true });
     await new Promise((resolve, reject) => {

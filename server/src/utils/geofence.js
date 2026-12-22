@@ -3,8 +3,9 @@ import GeofenceEvent from "../models/GeofenceEvent.js";
 import Shipment from "../models/Shipment.js";
 import { emitGeofenceEntered } from "../realtime/socket.js";
 import { logError } from "./logger.js";
-import { issueShipmentOtp } from "./otp.js";
-import { withOptionalTransaction } from "./transaction.js";
+import { consumeRecipientOtpQuota, generateDeliveryOtp } from "./otp.js";
+import { sendDeliveryOtpSms } from "./sms.js";
+import { withAcidTransaction } from "./transaction.js";
 
 const EARTH_RADIUS_METERS = 6_371_000;
 const AUTO_TRANSITION_FROM = new Set(["in_transit", "delayed"]);
@@ -26,7 +27,8 @@ export function distanceMetersBetween(lat1, lng1, lat2, lng2) {
 
 /**
  * Evaluates active in-progress dispatches for a vehicle against shipment destination
- * geofences, recording idempotent/recoverable arrival events and transitioning eligible shipments.
+ * geofences. Uses an outbox pattern: persists GeofenceEvent + Shipment transition +
+ * pending OTP state BEFORE dispatching SMS so SMS is never sent for an uncommitted transition.
  */
 export async function evaluateVehicleGeofences({
   vehicle,
@@ -34,7 +36,7 @@ export async function evaluateVehicleGeofences({
   longitude,
   recordedAt,
   accuracyMeters,
-  sendSms
+  sendSms = sendDeliveryOtpSms
 }) {
   const dispatches = await Dispatch.find({ vehicle: vehicle._id, status: "in_progress" })
     .select("_id dispatchCode shipments createdBy")
@@ -82,6 +84,8 @@ export async function evaluateVehicleGeofences({
     if (!dispatch) continue;
 
     let statusTransitioned = false;
+    let pendingOtpCode = null;
+
     if (AUTO_TRANSITION_FROM.has(shipment.status)) {
       const actorId = dispatch.createdBy || shipment.createdBy;
       shipment.status = "out_for_delivery";
@@ -98,14 +102,28 @@ export async function evaluateVehicleGeofences({
         details: `Auto-transitioned to out_for_delivery (${distanceMeters}m from destination)`,
         occurredAt: recordedAt
       });
-      await issueShipmentOtp(shipment, sendSms ? { sendSms } : undefined);
+
+      if (shipment.recipientPhone) {
+        const generated = generateDeliveryOtp();
+        pendingOtpCode = generated.code;
+        shipment.deliveryOtp = {
+          required: true,
+          status: "pending_send",
+          codeHash: generated.codeHash,
+          expiresAt: generated.expiresAt,
+          attempts: 0,
+          verifiedAt: null,
+          sentAt: null,
+          lastErrorCode: null
+        };
+      }
       statusTransitioned = true;
     }
 
     shipment.destinationGeofence.enteredAt = recordedAt;
 
     try {
-      await withOptionalTransaction(async (session) => {
+      await withAcidTransaction(async (session) => {
         const sessionOpts = session ? { session } : {};
         await GeofenceEvent.findOneAndUpdate(
           { shipment: shipment._id, eventType: "entered" },
@@ -127,6 +145,50 @@ export async function evaluateVehicleGeofences({
     } catch (error) {
       logError("geofence.arrival_persist_failed", error, { shipmentId: String(shipment._id) });
       continue;
+    }
+
+    // Dispatch SMS only AFTER database persistence has committed
+    if (pendingOtpCode && shipment.recipientPhone) {
+      const quota = await consumeRecipientOtpQuota(shipment.recipientPhone);
+      if (!quota.allowed) {
+        await Shipment.updateOne(
+          { _id: shipment._id },
+          {
+            $set: {
+              "deliveryOtp.status": "send_failed",
+              "deliveryOtp.codeHash": null,
+              "deliveryOtp.lastErrorCode": "OTP_RECIPIENT_RATE_LIMITED"
+            }
+          }
+        );
+        shipment.deliveryOtp.status = "send_failed";
+      } else {
+        const smsResult = await sendSms({
+          phone: shipment.recipientPhone,
+          trackingNumber: shipment.trackingNumber,
+          otp: pendingOtpCode
+        });
+        if (smsResult.delivered) {
+          const sentAt = new Date();
+          await Shipment.updateOne(
+            { _id: shipment._id },
+            { $set: { "deliveryOtp.status": "sent", "deliveryOtp.sentAt": sentAt } }
+          );
+          shipment.deliveryOtp.status = "sent";
+        } else {
+          await Shipment.updateOne(
+            { _id: shipment._id },
+            {
+              $set: {
+                "deliveryOtp.status": "send_failed",
+                "deliveryOtp.codeHash": null,
+                "deliveryOtp.lastErrorCode": smsResult.errorCode || "SMS_DELIVERY_FAILED"
+              }
+            }
+          );
+          shipment.deliveryOtp.status = "send_failed";
+        }
+      }
     }
 
     const payload = {

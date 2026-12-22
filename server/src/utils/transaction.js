@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { httpError } from "./httpError.js";
 
 function isStandaloneTransactionError(error) {
   return (
@@ -8,17 +9,27 @@ function isStandaloneTransactionError(error) {
   );
 }
 
-function supportsTransactions() {
+export function supportsTransactions() {
   const type = mongoose.connection.client?.topology?.description?.type;
   return type === "ReplicaSetWithPrimary" || type === "ReplicaSetNoPrimary" || type === "Sharded";
 }
 
 /**
- * Executes `work(session)` inside a MongoDB ACID transaction when running on a
- * replica set / mongos, and falls back to non-transactional execution on standalone nodes.
+ * Executes `work(session)` inside a MongoDB ACID transaction.
+ * In production, a replica set or mongos is strictly required.
+ * In non-production (development/test), standalone nodes fall back to sequential execution.
  */
-export async function withOptionalTransaction(work) {
+export async function withAcidTransaction(work, { env = process.env } = {}) {
+  const isProduction = env.NODE_ENV === "production";
+
   if (!supportsTransactions()) {
+    if (isProduction) {
+      throw httpError(
+        500,
+        "DATABASE_TRANSACTIONS_REQUIRED",
+        "MongoDB replica set is required for transactional consistency in production"
+      );
+    }
     return await work(null);
   }
 
@@ -30,7 +41,7 @@ export async function withOptionalTransaction(work) {
     });
     return result;
   } catch (error) {
-    if (isStandaloneTransactionError(error)) {
+    if (!isProduction && isStandaloneTransactionError(error)) {
       return await work(null);
     }
     throw error;

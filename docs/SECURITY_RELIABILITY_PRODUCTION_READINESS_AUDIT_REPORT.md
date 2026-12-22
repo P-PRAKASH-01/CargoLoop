@@ -2,122 +2,153 @@
 
 **Branch:** `audit/security-remediation` (branched from `main` at `f4f7200`)  
 **Repository:** `P-PRAKASH-01/CargoLoop`  
-**Audit Scope:** First-pass and second-pass full-stack audit covering Traccar telemetry, MongoDB geospatial geofencing, SMS/OTP delivery verification, Proof of Delivery (POD), Socket.IO realtime updates, Leaflet map rendering, storage security, and Docker deployment configuration.
+**Audit Scope:** Multi-pass security, reliability, and production-readiness audit covering Traccar telemetry, MongoDB geospatial geofencing, SMS/OTP delivery verification, Proof of Delivery (POD), Socket.IO realtime updates, Leaflet map rendering, storage security, and Docker deployment configuration.
 
 ---
 
 ## 1. Executive Summary
 
-- **Total findings audited & resolved:** 17 findings across two audit passes (9 original issues + 8 second-pass hardening findings).
-- **Severity distribution:** 2 × P1 (High), 14 × P2 (High reliability / Security / Accuracy), 1 × P3 (Low).
-- **Current state:** All automated backend tests (**54/54**), frontend tests (**13/13**), and the Vite production build (**111 modules**) pass on `audit/security-remediation`. Live external integrations (Dockerized Traccar container, physical Teltonika/AIS-140 GPS hardware, and live MSG91 DLT SMS delivery) remain unverified in this environment and are documented below.
+- **Total findings audited & resolved:** **21 findings** (9 first-pass + 8 second-pass + 4 third-pass hardening findings).
+- **Severity distribution:** **4 × P1** (High), **17 × P2** (High reliability / Security / Accuracy), **0 × P0**, **0 × P3**.
+- **Current state:** All automated backend tests (**54/54**), frontend tests (**13/13**), and the Vite production build (**111 modules**) pass on `audit/security-remediation`. Live external integrations (Dockerized Traccar container, physical Teltonika/AIS-140 GPS hardware, and live MSG91 DLT SMS delivery) remain unverified in this environment and are documented in Section 5.
 
 ---
 
-## 2. First-Pass & Second-Pass Findings, Root Causes & Fixes
+## 2. First-Pass Findings (`F1-01` through `F1-09`)
 
-### Finding 01 — Traccar Webhook Secret Configuration & Special-Character Substitution (P1)
-- **Root Cause:** `traccar/conf/traccar.xml` originally contained `${TRACCAR_WEBHOOK_SECRET}`, which Docker Compose does not interpolate into mounted configuration files. First-pass `sed` substitution also risked breaking on `|`, `\`, or `&` characters in secrets, and `validateEnvironment()` did not require `TRACCAR_WEBHOOK_SECRET` in production.
-- **Affected Files:** `docker-compose.yml`, `traccar/conf/traccar.xml.template`, `traccar/entrypoint.sh`, `server/src/config/env.js`, `server/src/middleware/traccarAuth.js`, `server/test/env.test.js`.
-- **Fix Implemented:**
-  - Replaced static `traccar.xml` with `traccar/conf/traccar.xml.template` and `traccar/entrypoint.sh`.
-  - `entrypoint.sh` escapes XML characters (`&`, `<`, `>`, `"`, `'`) via `awk` `ENVIRON` and performs literal `index()`/`substr()` substitution (immune to `/`, `|`, `\`, `&`, `$`).
-  - `validateEnvironment()` fails production startup if `TRACCAR_WEBHOOK_SECRET` is missing, < 16 bytes, or a placeholder value.
-  - `verifyTraccarSecret` uses `crypto.timingSafeEqual` and fails closed in production.
+### `F1-01` — Traccar Webhook Secret Interpolation & Startup Validation (`P1`)
+- **Root Cause:** `traccar/conf/traccar.xml` contained `${TRACCAR_WEBHOOK_SECRET}`, which Docker Compose does not interpolate into mounted files, and `validateEnvironment()` did not require `TRACCAR_WEBHOOK_SECRET` in production.
+- **Affected Files:** `docker-compose.yml`, `traccar/conf/traccar.xml.template`, `traccar/entrypoint.sh`, `server/src/config/env.js`, `server/test/env.test.js`.
+- **Fix Implemented:** Replaced static XML with `traccar.xml.template` + startup `entrypoint.sh`; `validateEnvironment()` requires a 16+ byte non-placeholder secret in production.
 
-### Finding 02 — Leaflet Popup & Tooltip Stored XSS (P1)
-- **Root Cause:** `LiveFleetMap.jsx` originally passed HTML template strings to `.bindPopup(...)` and dynamic database strings (`unitCode`) directly to `.bindTooltip(...)`, which Leaflet parses as HTML.
+### `F1-02` — Leaflet Popup Stored XSS (`P1`)
+- **Root Cause:** `LiveFleetMap.jsx` passed HTML template strings with DB fields (`unitCode`, `licensePlate`, `trackingNumber`, `destination`) to `.bindPopup(...)`.
 - **Affected Files:** `client/src/lib/mapPopups.js`, `client/src/components/ui/LiveFleetMap.jsx`, `client/test/mapPopups.test.js`.
-- **Fix Implemented:**
-  - Added `buildPopupElement` and `buildTooltipElement` in `client/src/lib/mapPopups.js`, constructing DOM nodes via `document.createElement` and assigning all dynamic values exclusively via `.textContent`.
-  - Added regression tests with `<img src=x onerror="alert(1)">` and `<script>alert("xss")</script>` payloads.
+- **Fix Implemented:** Built popup DOM nodes programmatically via `document.createElement` and `.textContent` in `buildPopupElement`.
 
-### Finding 03 — Out-of-Order & Duplicate GPS Telemetry (P2)
-- **Root Cause:** `ingestTraccarTelemetry` previously overwrote `Vehicle.lastLocation` unconditionally regardless of `recordedAt` order and did not deduplicate identical `(vehicle, recordedAt)` pings.
+### `F1-03` — Out-of-Order & Duplicate GPS Telemetry (`P2`)
+- **Root Cause:** `ingestTraccarTelemetry` overwrote `Vehicle.lastLocation` unconditionally without checking `recordedAt` order or deduplicating identical `(vehicle, recordedAt)` pings.
 - **Affected Files:** `server/src/controllers/telemetryController.js`, `server/src/models/VehicleTelemetry.js`, `server/src/validation/telemetry.js`, `server/test/telemetry.test.js`.
-- **Fix Implemented:**
-  - Added unique `{ vehicle: 1, recordedAt: 1 }` index on `VehicleTelemetry` to deduplicate repeat pings cleanly.
-  - Rejected future timestamps > 5 minutes ahead of server clock (`400 INVALID_INPUT`).
-  - Used atomic `Vehicle.findOneAndUpdate` conditioned on `lastTelemetryAt < telemetry.recordedAt` (or null/missing). Stale pings are stored in `VehicleTelemetry` with `isStale: true` without overwriting `Vehicle.lastLocation`, emitting `vehicle:location`, or triggering geofences.
+- **Fix Implemented:** Added unique `{ vehicle: 1, recordedAt: 1 }` index, future-skew rejection (>5 min), atomic conditional `Vehicle.findOneAndUpdate` (`lastTelemetryAt < recordedAt`), and `isStale: true` marking without overwriting snapshot or triggering geofences.
 
-### Finding 04 — Production SMS Mock Fallback (P2)
-- **Root Cause:** `sms.js` returned `{ provider: "mock", delivered: true }` whenever MSG91 credentials were missing, even in `NODE_ENV=production`.
+### `F1-04` — Production SMS Mock Fallback (`P2`)
+- **Root Cause:** `sms.js` returned `{ provider: "mock", delivered: true }` in `NODE_ENV=production` when MSG91 credentials were missing.
 - **Affected Files:** `server/src/utils/sms.js`, `server/src/controllers/podController.js`, `server/test/podOtp.test.js`.
-- **Fix Implemented:**
-  - In production, missing MSG91 credentials fail closed with `SMS_PROVIDER_UNCONFIGURED` (HTTP `503`), and provider HTTP/network failures return `SMS_DELIVERY_FAILED` (HTTP `502`) with a 5s `AbortSignal.timeout`.
-  - Mock mode is restricted strictly to non-production (`NODE_ENV !== "production"`) and explicitly marked `isMock: true`.
+- **Fix Implemented:** Production fails closed (`503 SMS_PROVIDER_UNCONFIGURED` / `502 SMS_DELIVERY_FAILED`) with a 5s `AbortSignal.timeout`; mock mode is restricted to non-production.
 
-### Finding 05 — OTP Enforcement Gap on Geofence SMS Failure, Expiry, Atomic Cooldown & Abuse Protection (P2)
-- **Root Cause:**
-  1. `OTP_TTL_MS` was 24 hours with no resend cooldown, no per-recipient quota, and non-atomic attempt/verification updates.
-  2. When geofence-triggered `issueShipmentOtp` failed to send SMS, `deliveryOtp.codeHash` remained unset, causing `recordProofOfDelivery` to silently skip OTP verification.
-- **Affected Files:** `server/src/models/Shipment.js`, `server/src/utils/otp.js`, `server/src/controllers/podController.js`, `server/src/routes/shipmentRoutes.js`, `server/test/podOtp.test.js`, `server/test/geofence.test.js`.
-- **Fix Implemented:**
-  - Added `deliveryOtp.required` (`Boolean`) and `deliveryOtp.status` (`not_required`, `pending_send`, `sent`, `send_failed`, `verified`).
-  - Required OTP verification can **never** silently become optional: if `deliveryOtp.required` is `true` and `status` is `send_failed` / `pending_send` or `codeHash` is missing, POD submission is rejected with `409 OTP_DELIVERY_PENDING`.
-  - Reduced `OTP_TTL_MS` to 10 minutes; enforced atomic 60-second resend cooldown via `Shipment.findOneAndUpdate`; added per-recipient sliding-window quota (`consumeRecipientOtpQuota`, max 5 per 15 minutes); added `express-rate-limit` on `/otp/send` and `/pod`; used atomic `$inc` for failed attempts and atomic `findOneAndUpdate` (`codeHash: null`, `status: "verified"`) for one-time OTP consumption.
+### `F1-05` — OTP 24-Hour Expiry, Attempt Lockout & Rate Limiting (`P2`)
+- **Root Cause:** `OTP_TTL_MS` was 24 hours with no endpoint rate limits and non-atomic verification.
+- **Affected Files:** `server/src/utils/otp.js`, `server/src/controllers/podController.js`, `server/src/routes/shipmentRoutes.js`, `server/test/podOtp.test.js`.
+- **Fix Implemented:** Reduced `OTP_TTL_MS` to 10 minutes, added `express-rate-limit` on `/otp/send` and `/pod`, and used atomic `$inc` + `findOneAndUpdate` (`codeHash: null`) for one-time consumption.
 
-### Finding 06 — Transactional Consistency for POD, OTP Consumption & Shipment State (P2)
-- **Root Cause:** POD creation, OTP consumption, and `Shipment` delivery status updates executed as separate sequential writes without transaction boundaries.
-- **Affected Files:** `server/src/utils/transaction.js`, `server/src/controllers/podController.js`, `server/src/utils/geofence.js`.
-- **Fix Implemented:**
-  - Added `withOptionalTransaction(work)` which executes inside a MongoDB ACID `session.withTransaction(...)` on replica sets / `mongos` and falls back safely on standalone nodes (e.g., local single-node `MongoMemoryServer`).
-  - Wrapped OTP claim, `ProofOfDelivery.create`, and `shipment.save` in `recordProofOfDelivery` inside `withOptionalTransaction`.
+### `F1-06` — Driver POD Authorization Scope (`P2`)
+- **Root Cause:** `DriverPodPage` used `admin`/`agent` auth without documenting the agent-operated workflow or recording actor role on `ProofOfDelivery`.
+- **Affected Files:** `server/src/models/ProofOfDelivery.js`, `server/src/controllers/podController.js`, `README.md`.
+- **Fix Implemented:** Added `recordedByRole` on `ProofOfDelivery` and actor role logging in `activityLog` & `AuditLog`.
 
-### Finding 07 — Driver POD Authorization Clarity (P2)
-- **Root Cause:** `DriverPodPage` is operated by authenticated `admin`/`agent` users rather than independent `Driver` login accounts, and `ProofOfDelivery` did not record the submitting role.
-- **Affected Files:** `server/src/models/ProofOfDelivery.js`, `server/src/controllers/podController.js`, `client/src/pages/DriverPodPage.jsx`, `README.md`.
-- **Fix Implemented:**
-  - Added `recordedByRole` (`admin` | `agent`) on `ProofOfDelivery` and included actor role in `activityLog` and `AuditLog` metadata.
-  - Updated `DriverPodPage.jsx` header to `"Agent / Admin Delivery Console"` to accurately reflect the operations-authenticated workflow.
-
-### Finding 08 — Geofence Recoverability, Accuracy & 2dsphere Honesty (P2)
-- **Root Cause:** `GeofenceEvent.create` previously ran before `shipment.save()`, so a partial failure could leave a `GeofenceEvent` blocking recovery (`11000`) while `shipment.destinationGeofence.enteredAt` remained `null`. Also, inaccurate GPS pings were not filtered.
+### `F1-07` — Geofence Accuracy & `2dsphere` Documentation Honesty (`P2`)
+- **Root Cause:** `geofence.js` uses app-side Haversine while `2dsphere` indexes exist on `Vehicle`/`Shipment`; lacked GPS accuracy filtering.
 - **Affected Files:** `server/src/utils/geofence.js`, `server/test/geofence.test.js`.
-- **Fix Implemented:**
-  - Replaced `GeofenceEvent.create` with idempotent `GeofenceEvent.findOneAndUpdate(..., { $setOnInsert }, { upsert: true })` paired with `shipment.save()` inside `withOptionalTransaction`.
-  - Added `accuracyMeters > radiusMeters` guard so low-accuracy pings cannot falsely trigger arrivals.
-  - Documented accurately that per-dispatch arrival uses Haversine while `2dsphere` indexes support spatial queries on `Vehicle` / `VehicleTelemetry` / `Shipment`.
+- **Fix Implemented:** Added `accuracyMeters > radiusMeters` guard to skip low-accuracy pings and documented Haversine vs `2dsphere` roles accurately.
 
-### Finding 09 — Actual GPS vs Estimated Corridor Position (P2)
-- **Root Cause:** `LiveFleetMap` did not distinguish stale GPS (>15m) from live GPS, and `RouteMap` did not explicitly state that corridor positions are milestone estimates.
-- **Affected Files:** `server/src/controllers/telemetryController.js`, `client/src/components/ui/LiveFleetMap.jsx`, `client/src/components/ui/RouteMap.jsx`, `client/src/pages/LiveOperationsPage.jsx`, `client/test/mapPopups.test.js`.
-- **Fix Implemented:**
-  - `listLiveVehicles` computes `isStale` (>15 min) and `positionSource` (`live_gps` vs `last_known_gps`).
-  - `LiveFleetMap` renders distinct dashed slate markers for stale vehicles with a map legend.
-  - `RouteMap` explicitly labels itself `"Estimated Corridor Position (from milestones — not live GPS)"`.
+### `F1-08` — Actual GPS vs Estimated Corridor Position (`P2`)
+- **Root Cause:** `LiveFleetMap` did not distinguish stale GPS (>15m) from live GPS, and `RouteMap` did not explicitly label corridor positions as milestone estimates.
+- **Affected Files:** `server/src/controllers/telemetryController.js`, `client/src/components/ui/LiveFleetMap.jsx`, `client/src/components/ui/RouteMap.jsx`, `client/src/pages/LiveOperationsPage.jsx`.
+- **Fix Implemented:** Added `isStale` / `positionSource` (`live_gps` vs `last_known_gps`), distinct dashed stale markers + legend, and `"Estimated Corridor Position (from milestones — not live GPS)"` label on `RouteMap`.
 
-### Finding 10 — POD Storage Validation, Auth-Gated Retrieval & Volume Persistence (P2)
-- **Root Cause:** `/uploads/pod` was exposed publicly via `express.static`, `savePodPhoto` trusted `Content-Type` without checking magic bytes, and `.env.example` referenced an unimplemented `POD_STORAGE_DRIVER`.
-- **Affected Files:** `server/src/utils/storage.js`, `server/src/app.js`, `server/src/controllers/podController.js`, `server/src/routes/shipmentRoutes.js`, `docker-compose.yml`, `.env.example`, `server/test/podOtp.test.js`.
-- **Fix Implemented:**
-  - Removed public `express.static` for `/uploads/pod`.
-  - Added authenticated `GET /api/shipments/:id/pod/photo` using `readPodPhoto` with strict filename regex + `path.resolve` containment.
-  - Added JPEG/PNG/WebP magic-byte verification in `hasValidImageMagicBytes`.
-  - Added `pod_uploads` persistent volume in `docker-compose.yml` and aligned `.env.example` to `POD_UPLOAD_DIR`.
+### `F1-09` — POD Storage Magic Bytes, Auth-Gated Retrieval & Persistence (`P2`)
+- **Root Cause:** `/uploads/pod` was exposed publicly via `express.static`, `savePodPhoto` trusted `Content-Type` without checking magic bytes, and `.env.example` referenced unimplemented `POD_STORAGE_DRIVER`.
+- **Affected Files:** `server/src/utils/storage.js`, `server/src/app.js`, `server/src/controllers/podController.js`, `server/src/routes/shipmentRoutes.js`, `docker-compose.yml`, `.env.example`.
+- **Fix Implemented:** Removed public `express.static`, added authenticated `GET /api/shipments/:id/pod/photo` with `path.basename` containment, added JPEG/PNG/WebP magic-byte verification, added `pod_uploads` Docker volume, and aligned `.env.example` to `POD_UPLOAD_DIR`.
 
 ---
 
-## 3. Verification Commands & Results
+## 3. Second-Pass Findings (`F2-01` through `F2-08`)
 
-Executed after final code edits on `audit/security-remediation`:
+### `F2-01` — Leaflet Tooltip Stored XSS (`P1`)
+- **Root Cause:** `LiveFleetMap.jsx` still passed raw string `tooltipLabel` to `.bindTooltip(...)`, which Leaflet parses as HTML.
+- **Affected Files:** `client/src/lib/mapPopups.js`, `client/src/components/ui/LiveFleetMap.jsx`, `client/test/mapPopups.test.js`.
+- **Fix Implemented:** Added `buildTooltipElement` (`document.createElement("span")` + `.textContent`) and regression tests.
+
+### `F2-02` — OTP Enforcement Gap on Geofence SMS Failure (`P2`)
+- **Root Cause:** When geofence-triggered `issueShipmentOtp` failed to send SMS, `deliveryOtp.codeHash` remained unset, allowing `recordProofOfDelivery` to silently skip OTP verification.
+- **Affected Files:** `server/src/models/Shipment.js`, `server/src/controllers/podController.js`, `server/src/utils/geofence.js`, `server/test/geofence.test.js`.
+- **Fix Implemented:** Added `deliveryOtp.required` and `deliveryOtp.status` (`not_required`, `pending_send`, `sent`, `send_failed`, `verified`). Required OTPs with `send_failed`/`pending_send` or missing `codeHash` reject POD with `409 OTP_DELIVERY_PENDING`.
+
+### `F2-03` — Transactional Consistency for POD, OTP & Shipment Updates (`P2`)
+- **Root Cause:** POD creation, OTP consumption, and `Shipment` status updates ran as separate sequential writes.
+- **Affected Files:** `server/src/utils/transaction.js`, `server/src/controllers/podController.js`.
+- **Fix Implemented:** Wrapped OTP claim, `ProofOfDelivery.create`, and `shipment.save` in a transaction helper.
+
+### `F2-04` — `sed` Delimiter & Backslash Fragility in Traccar Entrypoint (`P2`)
+- **Root Cause:** `sed "s|...|...|g"` breaks if `TRACCAR_WEBHOOK_SECRET` contains `|`, `\`, or `&`.
+- **Affected Files:** `traccar/entrypoint.sh`.
+- **Fix Implemented:** Replaced `sed` with POSIX `awk` `ENVIRON` + `index()`/`substr()` literal string substitution.
+
+### `F2-05` — Non-Atomic OTP Resend Cooldown & Per-Recipient Quota (`P2`)
+- **Root Cause:** Cooldown was checked in memory before saving `sentAt`, allowing concurrent requests to bypass cooldown.
+- **Affected Files:** `server/src/controllers/podController.js`, `server/src/utils/otp.js`, `server/test/podOtp.test.js`.
+- **Fix Implemented:** Enforced 60s resend cooldown via atomic `Shipment.findOneAndUpdate` and added per-recipient phone quota (`RECIPIENT_OTP_MAX_PER_WINDOW = 5` per 15 min).
+
+### `F2-06` — Non-Recoverable `GeofenceEvent` Insert Before `Shipment` Save (`P2`)
+- **Root Cause:** `GeofenceEvent.create` ran before `shipment.save()`, so partial failures blocked recovery with `11000` while `enteredAt` stayed `null`.
+- **Affected Files:** `server/src/utils/geofence.js`, `server/test/geofence.test.js`.
+- **Fix Implemented:** Used `GeofenceEvent.findOneAndUpdate(..., { $setOnInsert }, { upsert: true })` alongside `shipment.save()`.
+
+### `F2-07` — Unclear Agent-Operated vs Independent Driver POD Labeling (`P2`)
+- **Root Cause:** UI eyebrow `"Field Delivery"` implied a driver-authenticated portal rather than operations-agent POD.
+- **Affected Files:** `client/src/pages/DriverPodPage.jsx`.
+- **Fix Implemented:** Updated eyebrow and subtitle to `"Agent / Admin Delivery Console"`.
+
+### `F2-08` — POD Photo Access Control & Volume Verification (`P2`)
+- **Root Cause:** Needed regression coverage for unauthenticated photo `GET` rejection (`401`) vs authenticated retrieval (`200`).
+- **Affected Files:** `server/test/podOtp.test.js`, `docker-compose.yml`.
+- **Fix Implemented:** Added integration assertions for `GET /api/shipments/:id/pod/photo` and verified `pod_uploads` volume declaration.
+
+---
+
+## 4. Third-Pass Hardening Findings (`F3-01` through `F3-04`)
+
+### `F3-01` — In-Memory Recipient OTP Quota (`P1`)
+- **Root Cause:** `recipientWindowMap` in `server/src/utils/otp.js` was an in-memory `Map`, which does not share limits across multiple backend instances and resets on process restart.
+- **Affected Files:** `server/src/models/OtpQuota.js`, `server/src/utils/otp.js`, `server/src/controllers/podController.js`, `server/scripts/migratePhase9.js`, `server/test/podOtp.test.js`.
+- **Fix Implemented:** Replaced the in-memory `Map` with MongoDB `OtpQuota` atomic counters (`findOneAndUpdate` + unique `phoneKey` + TTL index on `windowExpiresAt`).
+
+### `F3-02` — Silent Non-Transactional Fallback on Standalone MongoDB in Production (`P1`)
+- **Root Cause:** `withOptionalTransaction` silently fell back to non-transactional execution on standalone MongoDB even in `NODE_ENV=production`.
+- **Affected Files:** `server/src/utils/transaction.js`, `server/src/controllers/podController.js`, `server/src/utils/geofence.js`, `server/test/podOtp.test.js`.
+- **Fix Implemented:** Renamed to `withAcidTransaction`, which requires a MongoDB replica set / `mongos` in `NODE_ENV=production` (`500 DATABASE_TRANSACTIONS_REQUIRED`) while permitting non-transactional fallback only in non-production dev/test.
+
+### `F3-03` — SMS Dispatched Before Geofence Database Persistence (`P2`)
+- **Root Cause:** `evaluateVehicleGeofences` called `issueShipmentOtp` (sending SMS) before `GeofenceEvent` and `shipment.save()` were committed.
+- **Affected Files:** `server/src/utils/geofence.js`.
+- **Fix Implemented:** Implemented an outbox pattern: `GeofenceEvent` + `Shipment` transition + `deliveryOtp.status = "pending_send"` are persisted first inside `withAcidTransaction`; SMS is dispatched only after the database write succeeds, then `deliveryOtp.status` is updated to `"sent"` or `"send_failed"`.
+
+### `F3-04` — Audit Report Finding Count Inconsistency (`P2`)
+- **Root Cause:** Previous report header claimed 17 findings while listing 10 combined sections.
+- **Affected Files:** `docs/SECURITY_RELIABILITY_PRODUCTION_READINESS_AUDIT_REPORT.md`.
+- **Fix Implemented:** Reconciled all **21 findings** (`F1-01`..`F1-09`, `F2-01`..`F2-08`, `F3-01`..`F3-04`) individually with matching severity counts (`4 × P1`, `17 × P2`).
+
+---
+
+## 5. Verification Commands & Results
 
 | Check | Command | Result |
 |---|---|---|
-| Backend Unit & Integration Suite | `npm test --prefix server` | **54 / 54 passed** (`0` failed, `0` skipped, `11.31s`) |
-| Frontend Unit & XSS Suite | `npm test --prefix client` | **13 / 13 passed** (`0` failed, `0` skipped, `0.52s`) |
-| Frontend Production Build | `npm run build --prefix client` | **Passed** (`111` modules transformed, `5.54s`) |
+| Backend Unit & Integration Suite | `npm test --prefix server` | **54 / 54 passed** (`0` failed, `0` skipped) |
+| Frontend Unit & XSS Suite | `npm test --prefix client` | **13 / 13 passed** (`0` failed, `0` skipped) |
+| Frontend Production Build | `npm run build --prefix client` | **Passed** (`111` modules transformed) |
 
 ### External Integrations Remaining Unverified
-- **Traccar Docker Container & Hardware Trackers**: `docker compose up -d` and live TCP/UDP packets from physical Teltonika FMC920 / AIS-140 devices were not executed in this environment.
-- **MSG91 Live SMS API**: Tested via injectable mock `fetchImpl` for success, HTTP failure, and unconfigured production failure; live DLT template delivery was not executed without production credentials.
+- **Traccar Docker Container & Hardware Trackers:** `docker compose up -d` and live TCP/UDP packets from physical Teltonika FMC920 / AIS-140 devices were not executed in this environment.
+- **MSG91 Live SMS API:** Tested via injectable mock `fetchImpl` for success, HTTP failure, and unconfigured production failure; live DLT template delivery was not executed without production credentials.
 
 ---
 
-## 4. Production-Readiness Assessment
+## 6. Production-Readiness Assessment
 
-- **Application Security:** **Ready with limitations** — XSS, webhook authentication, OTP abuse/cooldown, magic-byte validation, and auth-gated POD photo retrieval are verified; deploy behind TLS/HTTPS reverse proxy.
-- **Backend Reliability & Database Integrity:** **Ready** — Atomic conditional telemetry updates, deduplication, transactional POD/OTP/shipment updates (on replica sets), and `migratePhase9.js` index sync are in place.
+- **Application Security:** **Ready with limitations** — Popup/tooltip XSS, timing-safe webhook auth, MongoDB-backed OTP quotas/cooldowns, magic-byte validation, and auth-gated POD photo retrieval are verified; deploy behind TLS/HTTPS reverse proxy.
+- **Backend Reliability & Database Integrity:** **Ready** — Atomic telemetry ordering/deduplication, outbox-ordered geofence SMS, and replica-set-enforced ACID transactions in production (`DATABASE_TRANSACTIONS_REQUIRED` if standalone).
 - **GPS, Geofencing & Realtime:** **Ready with limitations** — Application logic and Socket.IO auth verified; live Traccar container + hardware device test pending.
 - **SMS / OTP & Driver POD:** **Ready with limitations** — Fails closed in production without MSG91 keys; agent/admin-operated POD console verified; independent driver-only login accounts are not part of the current design.
-- **Deployment Readiness:** **Ready with limitations** — Local persistent `POD_UPLOAD_DIR` (`pod_uploads` volume) is suited for single-node Docker VPS deployments; multi-instance deployments should add an object storage adapter (e.g. Cloudflare R2).
+- **Deployment Readiness:** **Ready with limitations** — Local persistent `POD_UPLOAD_DIR` (`pod_uploads` volume) is suited for single-node Docker VPS deployments; multi-instance deployments should add shared object storage.

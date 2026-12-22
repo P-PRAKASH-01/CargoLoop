@@ -1,4 +1,5 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import OtpQuota from "../models/OtpQuota.js";
 import { sendDeliveryOtpSms } from "./sms.js";
 
 export const OTP_TTL_MS = 10 * 60 * 1000;
@@ -7,35 +8,70 @@ export const MAX_OTP_ATTEMPTS = 5;
 export const RECIPIENT_OTP_WINDOW_MS = 15 * 60 * 1000;
 export const RECIPIENT_OTP_MAX_PER_WINDOW = 5;
 
-const recipientWindowMap = new Map();
-
 function getOtpSecret() {
   return process.env.JWT_SECRET || "cargoloop-dev-otp-secret";
 }
 
-function normalizePhoneKey(phone) {
+export function normalizePhoneKey(phone) {
   return String(phone || "").replace(/[^\d+]/g, "");
 }
 
-export function consumeRecipientOtpQuota(phone, nowMs = Date.now()) {
-  const key = normalizePhoneKey(phone);
-  if (!key) return { allowed: false, retryAfterSeconds: 0 };
+/**
+ * Atomically consumes one OTP quota slot for a recipient phone number in MongoDB
+ * so rate limits are shared across backend instances and survive restarts.
+ */
+export async function consumeRecipientOtpQuota(phone, nowMs = Date.now()) {
+  const phoneKey = normalizePhoneKey(phone);
+  if (!phoneKey) return { allowed: false, retryAfterSeconds: 0 };
 
-  const cutoff = nowMs - RECIPIENT_OTP_WINDOW_MS;
-  const recent = (recipientWindowMap.get(key) || []).filter((ts) => ts > cutoff);
-  if (recent.length >= RECIPIENT_OTP_MAX_PER_WINDOW) {
-    const oldest = recent[0];
-    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + RECIPIENT_OTP_WINDOW_MS - nowMs) / 1000));
-    recipientWindowMap.set(key, recent);
-    return { allowed: false, retryAfterSeconds };
+  const now = new Date(nowMs);
+  const nextExpiry = new Date(nowMs + RECIPIENT_OTP_WINDOW_MS);
+
+  // 1. Reset expired window or create new window atomically
+  const resetOrCreated = await OtpQuota.findOneAndUpdate(
+    {
+      phoneKey,
+      $or: [{ windowExpiresAt: { $lte: now } }]
+    },
+    { $set: { count: 1, windowExpiresAt: nextExpiry } },
+    { returnDocument: "after" }
+  );
+  if (resetOrCreated) {
+    return { allowed: true, retryAfterSeconds: 0 };
   }
-  recent.push(nowMs);
-  recipientWindowMap.set(key, recent);
-  return { allowed: true, retryAfterSeconds: 0 };
+
+  // 2. Try inserting if no document exists yet
+  try {
+    await OtpQuota.create({ phoneKey, count: 1, windowExpiresAt: nextExpiry });
+    return { allowed: true, retryAfterSeconds: 0 };
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+  }
+
+  // 3. Increment existing active window atomically if under limit
+  const incremented = await OtpQuota.findOneAndUpdate(
+    {
+      phoneKey,
+      windowExpiresAt: { $gt: now },
+      count: { $lt: RECIPIENT_OTP_MAX_PER_WINDOW }
+    },
+    { $inc: { count: 1 } },
+    { returnDocument: "after" }
+  );
+  if (incremented) {
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  const current = await OtpQuota.findOne({ phoneKey }).select("windowExpiresAt").lean();
+  const expiresMs = current?.windowExpiresAt ? new Date(current.windowExpiresAt).valueOf() : nowMs + RECIPIENT_OTP_WINDOW_MS;
+  return {
+    allowed: false,
+    retryAfterSeconds: Math.max(1, Math.ceil((expiresMs - nowMs) / 1000))
+  };
 }
 
-export function resetRecipientOtpQuota() {
-  recipientWindowMap.clear();
+export async function resetRecipientOtpQuota() {
+  await OtpQuota.deleteMany({});
 }
 
 export function hashDeliveryOtp(code) {
@@ -76,7 +112,7 @@ export async function issueShipmentOtp(shipment, { sendSms = sendDeliveryOtpSms 
     };
   }
 
-  const quota = consumeRecipientOtpQuota(shipment.recipientPhone);
+  const quota = await consumeRecipientOtpQuota(shipment.recipientPhone);
   if (!quota.allowed) {
     shipment.deliveryOtp = {
       required: true,
