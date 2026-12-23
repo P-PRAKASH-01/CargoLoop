@@ -61,7 +61,7 @@ test("decodePolyline6 and computeBounds decode precision-6 Valhalla shapes into 
   });
 });
 
-test("resolveValhallaCosting distinguishes standard, generic_truck, and verified_truck profiles", () => {
+test("resolveValhallaCosting distinguishes standard, generic_truck, and authoritative verified_truck profiles", () => {
   const standard = resolveValhallaCosting(null);
   assert.equal(standard.costing, "auto");
   assert.equal(standard.profileMode, "standard");
@@ -70,6 +70,7 @@ test("resolveValhallaCosting distinguishes standard, generic_truck, and verified
   const van = resolveValhallaCosting({ type: "van" });
   assert.equal(van.costing, "auto");
   assert.equal(van.profileMode, "standard");
+  assert.equal(van.compatibilityStatus, "not_verified");
 
   const genericTruck = resolveValhallaCosting({ type: "box_truck" });
   assert.equal(genericTruck.costing, "truck");
@@ -77,9 +78,18 @@ test("resolveValhallaCosting distinguishes standard, generic_truck, and verified
   assert.equal(genericTruck.compatibilityStatus, "not_verified");
   assert.equal(genericTruck.costingOptions, undefined);
 
+  // Client-supplied verifiedSpecs property must be ignored; only _authoritativeVerifiedSpecs counts
+  const spoofedTruck = resolveValhallaCosting({
+    type: "semi_trailer",
+    verifiedSpecs: { heightMeters: 4.1, widthMeters: 2.55, lengthMeters: 16.5, grossWeightTons: 38 }
+  });
+  assert.equal(spoofedTruck.profileMode, "generic_truck");
+  assert.equal(spoofedTruck.compatibilityStatus, "not_verified");
+  assert.equal(spoofedTruck.costingOptions, undefined);
+
   const verifiedTruck = resolveValhallaCosting({
     type: "semi_trailer",
-    verifiedSpecs: {
+    _authoritativeVerifiedSpecs: {
       heightMeters: 4.1,
       widthMeters: 2.55,
       lengthMeters: 16.5,
@@ -103,19 +113,51 @@ test("resolveValhallaCosting distinguishes standard, generic_truck, and verified
   });
 });
 
-test("parseRoutePreviewInput rejects invalid coordinates, identical points, and unsupported fields", () => {
-  assert.throws(
-    () => parseRoutePreviewInput({
-      origin: { latitude: 95, longitude: 72 },
-      destination: { latitude: 28, longitude: 77 }
-    }),
-    { status: 400, code: "INVALID_INPUT" }
-  );
+test("parseRoutePreviewInput enforces numeric coordinates, preserves 0/boundary values, and rejects verifiedSpecs", () => {
+  const zeroAndBoundary = parseRoutePreviewInput({
+    origin: { latitude: 0, longitude: 0 },
+    destination: { latitude: -90, longitude: 180 }
+  });
+  assert.deepEqual(zeroAndBoundary.origin, { latitude: 0, longitude: 0 });
+  assert.deepEqual(zeroAndBoundary.destination, { latitude: -90, longitude: 180 });
+
+  for (const badLat of [null, "", "19.076", NaN, Infinity, true, 90.0001, -90.0001]) {
+    assert.throws(
+      () => parseRoutePreviewInput({
+        origin: { latitude: badLat, longitude: 72 },
+        destination: { latitude: 28, longitude: 77 }
+      }),
+      { status: 400, code: "INVALID_INPUT" }
+    );
+  }
+
+  for (const badLng of [null, "", "72.877", NaN, false, 180.0001, -180.0001]) {
+    assert.throws(
+      () => parseRoutePreviewInput({
+        origin: { latitude: 19, longitude: badLng },
+        destination: { latitude: 28, longitude: 77 }
+      }),
+      { status: 400, code: "INVALID_INPUT" }
+    );
+  }
 
   assert.throws(
     () => parseRoutePreviewInput({
       origin: { latitude: 19.076, longitude: 72.8777 },
       destination: { latitude: 19.076, longitude: 72.8777 }
+    }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
+
+  // Client-supplied verifiedSpecs and capacityKg must both be rejected
+  assert.throws(
+    () => parseRoutePreviewInput({
+      origin: { latitude: 19.076, longitude: 72.8777 },
+      destination: { latitude: 28.6139, longitude: 77.209 },
+      vehicleProfile: {
+        type: "box_truck",
+        verifiedSpecs: { heightMeters: 4, widthMeters: 2.5, lengthMeters: 10, grossWeightTons: 18 }
+      }
     }),
     { status: 400, code: "INVALID_INPUT" }
   );
@@ -150,6 +192,14 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
       await new Promise((resolve) => setTimeout(resolve, 1500));
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ trip: { legs: [] } }));
+      return;
+    }
+
+    if (valhallaBehavior === "slow_body") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write('{"trip":{"summary":');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      res.end('{"length":10,"time":60},"legs":[]}}');
       return;
     }
 
@@ -338,7 +388,53 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
     });
     assert.equal(timeoutRes.status, 504);
 
-    // 8. Shipment pickupLocation: exact hub populates, unknown hub stays undefined (no hashed coords)
+    // 7b. Slow provider response body -> 504
+    valhallaBehavior = "slow_body";
+    const slowBodyRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(slowBodyRes.status, 504);
+
+    // 7c. Unknown vehicleId -> 404 VEHICLE_NOT_FOUND
+    valhallaBehavior = "ok";
+    const missingVehicleRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 },
+        vehicleProfile: { vehicleId: new mongoose.Types.ObjectId().toString() }
+      })
+    });
+    assert.equal(missingVehicleRes.status, 404);
+
+    // 7d. vehicleId + conflicting type -> 400 INVALID_INPUT
+    const mismatchRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 },
+        vehicleProfile: { vehicleId: String(vehicle._id), type: "van" }
+      })
+    });
+    assert.equal(mismatchRes.status, 400);
+
+    // 8. Shipment pickupLocation: city-centre hub string must NOT auto-populate verified pickupLocation
     const knownRes = await fetch(`${apiOrigin}/api/shipments`, {
       method: "POST",
       headers: {
@@ -354,11 +450,11 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
     });
     assert.equal(knownRes.status, 201);
     const knownShipment = (await knownRes.json()).data.shipment;
-    assert.equal(knownShipment.pickupLocation.type, "Point");
-    assert.deepEqual(knownShipment.pickupLocation.coordinates, [72.8777, 19.076]);
+    assert.equal(knownShipment.pickupLocation, undefined);
     assert.equal(knownShipment.destinationGeofence, undefined);
 
     const saved = await Shipment.findById(knownShipment._id).lean();
+    assert.equal(saved.pickupLocation, undefined);
     assert.equal(saved.destinationGeofence, undefined);
   } finally {
     if (prevValhallaUrl === undefined) delete process.env.VALHALLA_BASE_URL;

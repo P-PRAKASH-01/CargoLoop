@@ -9,7 +9,7 @@ const TRUCK_VEHICLE_TYPES = new Set(["box_truck", "semi_trailer", "reefer"]);
  */
 export function resolveValhallaCosting(vehicleProfile = null) {
   const vehicleType = vehicleProfile?.type || null;
-  const specs = vehicleProfile?.verifiedSpecs || null;
+  const specs = vehicleProfile?._authoritativeVerifiedSpecs || null;
 
   if (!vehicleType || vehicleType === "van") {
     return {
@@ -148,6 +148,7 @@ export function createValhallaAdapter({
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       let response;
+      let payload = null;
       try {
         response = await fetchImpl(`${normalizedBaseUrl}/route`, {
           method: "POST",
@@ -155,20 +156,25 @@ export function createValhallaAdapter({
           body: JSON.stringify(body),
           signal: controller.signal
         });
+
+        try {
+          payload = await response.json();
+        } catch (parseError) {
+          if (parseError?.name === "AbortError" || controller.signal.aborted) {
+            throw httpError(504, "PROVIDER_TIMEOUT", "Routing provider request timed out");
+          }
+          payload = null;
+        }
       } catch (error) {
-        if (error?.name === "AbortError") {
+        if (error?.status) {
+          throw error;
+        }
+        if (error?.name === "AbortError" || controller.signal.aborted) {
           throw httpError(504, "PROVIDER_TIMEOUT", "Routing provider request timed out");
         }
         throw httpError(502, "PROVIDER_UNAVAILABLE", "Routing provider is currently unavailable");
       } finally {
         clearTimeout(timer);
-      }
-
-      let payload = null;
-      try {
-        payload = await response.json();
-      } catch {
-        payload = null;
       }
 
       if (!response.ok) {

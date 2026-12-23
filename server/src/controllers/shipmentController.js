@@ -148,15 +148,6 @@ export async function createShipment(req, res) {
     const exists = await Order.exists({ _id: input.order });
     if (!exists) throw httpError(404, "ORDER_NOT_FOUND", "Order not found");
   }
-  if (!input.pickupLocation) {
-    const resolvedOrigin = resolveHubLocation(input.origin);
-    if (resolvedOrigin.exact) {
-      input.pickupLocation = {
-        type: "Point",
-        coordinates: [resolvedOrigin.lng, resolvedOrigin.lat]
-      };
-    }
-  }
   if (!input.destinationGeofence) {
     const resolved = resolveHubLocation(input.destination);
     if (resolved.exact) {

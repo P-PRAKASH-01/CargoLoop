@@ -24,9 +24,10 @@ export async function previewRoute(
     if (!vehicle) {
       throw httpError(404, "VEHICLE_NOT_FOUND", "Vehicle not found");
     }
-    if (!effectiveProfile.type) {
-      effectiveProfile.type = vehicle.type;
+    if (effectiveProfile.type && effectiveProfile.type !== vehicle.type) {
+      throw httpError(400, "INVALID_INPUT", "vehicleProfile.type does not match the specified vehicle");
     }
+    effectiveProfile.type = vehicle.type;
   }
 
   return provider.getRoute({

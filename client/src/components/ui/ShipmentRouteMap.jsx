@@ -46,7 +46,7 @@ export default function ShipmentRouteMap({
   const mapRef = useRef(null);
   const routeLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
-  const hasFittedRef = useRef(false);
+  const lastFitKeyRef = useRef("");
 
   const endpoints = useMemo(() => extractShipmentEndpoints(shipment), [shipment]);
   const [manualPickup, setManualPickup] = useState(null);
@@ -65,7 +65,7 @@ export default function ShipmentRouteMap({
   useEffect(() => {
     setManualPickup(null);
     setPickingOnMap(false);
-    hasFittedRef.current = false;
+    lastFitKeyRef.current = "";
   }, [shipment?._id]);
 
   // Initialize Leaflet map once
@@ -312,9 +312,24 @@ export default function ShipmentRouteMap({
       boundsPoints.push(gpsLatLng);
     }
 
-    if (boundsPoints.length > 0 && !hasFittedRef.current) {
-      map.fitBounds(boundsPoints, { padding: [40, 40], maxZoom: 13 });
-      hasFittedRef.current = true;
+    const fitKey = [
+      shipment?._id || "",
+      selectedRouteId,
+      routeData?.primaryRoute?.geometry?.coordinates?.length || 0,
+      routeData?.alternatives?.length || 0,
+      activeOrigin ? `${activeOrigin.latitude},${activeOrigin.longitude}` : "",
+      activeDestination ? `${activeDestination.latitude},${activeDestination.longitude}` : ""
+    ].join("|");
+
+    const activeRoute = [routeData?.primaryRoute, ...(routeData?.alternatives || [])]
+      .filter(Boolean)
+      .find((r) => r.id === selectedRouteId) || routeData?.primaryRoute;
+    const activeRouteLatLngs = activeRoute ? toLatLngs(activeRoute.geometry) : [];
+    const targetBounds = activeRouteLatLngs.length >= 2 ? activeRouteLatLngs : boundsPoints;
+
+    if (targetBounds.length > 0 && lastFitKeyRef.current !== fitKey) {
+      map.fitBounds(targetBounds, { padding: [40, 40], maxZoom: 14 });
+      lastFitKeyRef.current = fitKey;
     }
   }, [routeData, selectedRouteId, activeOrigin, activeDestination, vehicle, shipment, manualPickup]);
 
@@ -364,7 +379,7 @@ export default function ShipmentRouteMap({
               <span
                 className={`h-2 w-2 rounded-full ${socketConnected ? "bg-emerald-500" : "bg-amber-500"}`}
               />
-              {socketConnected ? "Live GPS Connected" : "GPS Polling / Idle"}
+              {socketConnected ? "Live GPS Connected" : "Live GPS Disconnected"}
             </span>
           )}
 
