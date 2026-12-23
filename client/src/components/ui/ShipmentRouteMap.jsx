@@ -259,7 +259,7 @@ export default function ShipmentRouteMap({
     if (activeDestination) {
       const destLatLng = [activeDestination.latitude, activeDestination.longitude];
       const radius = shipment?.destinationGeofence?.radiusMeters || 500;
-      const entered = Boolean(shipment?.destinationGeofence?.enteredAt);
+      const entered = manualDestination ? false : Boolean(shipment?.destinationGeofence?.enteredAt);
 
       L.circle(destLatLng, {
         radius,
@@ -447,7 +447,9 @@ export default function ShipmentRouteMap({
 
       {activeDestination && !activeOrigin && (
         <div className="border-b border-sky-100 bg-sky-50 px-5 py-2.5 text-xs text-sky-900">
-          Verified pickup coordinates are not set for <span className="font-semibold">{shipment?.origin}</span>. Click{" "}
+          {endpoints.hasUnverifiedOrigin
+            ? "Existing pickup coordinates lack verified facility provenance and are not used for routing. Click "
+            : <>Verified pickup coordinates are not set for <span className="font-semibold">{shipment?.origin}</span>. Click </>}
           <span className="font-semibold">Select pickup on map</span> to choose an exact pickup point and preview the route.
         </div>
       )}

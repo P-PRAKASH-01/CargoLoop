@@ -1,20 +1,24 @@
 import { apiRequest } from "./api.js";
 
-const VERIFIED_DESTINATION_SOURCES = new Set(["explicit", "verified_facility"]);
+const VERIFIED_COORDINATE_SOURCES = new Set(["explicit", "verified_facility"]);
 
 /**
  * Extracts verified pickup and destination coordinates from a shipment record.
  * Returns null for missing or unverified/legacy-fallback coordinates; never fabricates coordinates.
  */
 export function extractShipmentEndpoints(shipment) {
-  const pickupCoords = shipment?.pickupLocation?.coordinates;
+  const pickupLocation = shipment?.pickupLocation;
+  const pickupCoords = pickupLocation?.coordinates;
   const destGeofence = shipment?.destinationGeofence;
   const destCoords = destGeofence?.center?.coordinates;
 
-  const origin = Array.isArray(pickupCoords)
+  const hasRawOrigin = Array.isArray(pickupCoords)
     && pickupCoords.length === 2
     && Number.isFinite(pickupCoords[0])
-    && Number.isFinite(pickupCoords[1])
+    && Number.isFinite(pickupCoords[1]);
+
+  const isVerifiedOrigin = hasRawOrigin && VERIFIED_COORDINATE_SOURCES.has(pickupLocation?.source);
+  const origin = isVerifiedOrigin
     ? { latitude: pickupCoords[1], longitude: pickupCoords[0] }
     : null;
 
@@ -23,7 +27,7 @@ export function extractShipmentEndpoints(shipment) {
     && Number.isFinite(destCoords[0])
     && Number.isFinite(destCoords[1]);
 
-  const isVerifiedDestination = hasRawDestination && VERIFIED_DESTINATION_SOURCES.has(destGeofence?.source);
+  const isVerifiedDestination = hasRawDestination && VERIFIED_COORDINATE_SOURCES.has(destGeofence?.source);
   const destination = isVerifiedDestination
     ? { latitude: destCoords[1], longitude: destCoords[0] }
     : null;
@@ -31,6 +35,7 @@ export function extractShipmentEndpoints(shipment) {
   return {
     origin,
     destination,
+    hasUnverifiedOrigin: Boolean(hasRawOrigin && !isVerifiedOrigin),
     hasUnverifiedDestination: Boolean(hasRawDestination && !isVerifiedDestination),
     hasVerifiedEndpoints: Boolean(origin && destination)
   };

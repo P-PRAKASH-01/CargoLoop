@@ -70,6 +70,11 @@ const shipmentSchema = new mongoose.Schema(
           coordinates: {
             type: [Number],
             required: true
+          },
+          source: {
+            type: String,
+            enum: ["explicit", "verified_facility", "city_centroid_fallback"],
+            default: undefined
           }
         },
         { _id: false }

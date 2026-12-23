@@ -182,7 +182,7 @@ test("parseShipmentCreateInput enforces strict numeric coordinates for pickupLoc
     pickupLocation: { latitude: 0, longitude: 0 },
     destinationGeofence: { latitude: -90, longitude: 180, radiusMeters: 50 }
   });
-  assert.deepEqual(zeroCoords.pickupLocation, { type: "Point", coordinates: [0, 0] });
+  assert.deepEqual(zeroCoords.pickupLocation, { type: "Point", coordinates: [0, 0], source: "explicit" });
   assert.equal(zeroCoords.destinationGeofence.source, "explicit");
   assert.deepEqual(zeroCoords.destinationGeofence.center.coordinates, [180, -90]);
 
@@ -536,6 +536,7 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
     });
     assert.equal(explicitRes.status, 201);
     const explicitShipment = (await explicitRes.json()).data.shipment;
+    assert.equal(explicitShipment.pickupLocation.source, "explicit");
     assert.deepEqual(explicitShipment.pickupLocation.coordinates, [72.8777, 19.076]);
     assert.equal(explicitShipment.destinationGeofence.source, "explicit");
     assert.deepEqual(explicitShipment.destinationGeofence.center.coordinates, [77.209, 28.6139]);

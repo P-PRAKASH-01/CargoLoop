@@ -160,7 +160,8 @@ function parseMetadata(body, { partial = false } = {}) {
       const lng = parseStrictFiniteNumber(body.pickupLocation.longitude, "pickupLocation.longitude", { min: -180, max: 180 });
       result.pickupLocation = {
         type: "Point",
-        coordinates: [lng, lat]
+        coordinates: [lng, lat],
+        source: "explicit"
       };
     }
   }
