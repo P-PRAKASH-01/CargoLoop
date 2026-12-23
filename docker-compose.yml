@@ -18,7 +18,25 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  valhalla:
+    image: ghcr.io/gis-ops/docker-valhalla/valhalla:latest
+    container_name: cargoloop-valhalla
+    profiles:
+      - routing
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      tile_urls: ${VALHALLA_TILE_URLS:-}
+      use_tiles_ignore_pbf: "True"
+      build_elevation: "False"
+      build_admins: "True"
+      build_time_zones: "True"
+    volumes:
+      - valhalla_tiles:/custom_files
+
 volumes:
   traccar_data:
   traccar_logs:
   pod_uploads:
+  valhalla_tiles:

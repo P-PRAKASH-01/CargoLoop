@@ -61,6 +61,7 @@ function parseMetadata(body, { partial = false } = {}) {
     "orderId",
     "serviceLevel",
     "weightKg",
+    "pickupLocation",
     "destinationGeofence"
   ]);
   const unknownFields = Object.keys(body).filter((key) => !allowedFields.has(key));
@@ -137,6 +138,26 @@ function parseMetadata(body, { partial = false } = {}) {
     result.order = validateObjectIdField(body.orderId, "orderId");
   } else if (partial && body.orderId === null) {
     result.order = null;
+  }
+
+  if (Object.hasOwn(body, "pickupLocation")) {
+    if (body.pickupLocation === null) {
+      result.pickupLocation = undefined;
+    } else {
+      requireObject(body.pickupLocation);
+      const lat = Number(body.pickupLocation.latitude);
+      const lng = Number(body.pickupLocation.longitude);
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+        throw httpError(400, "INVALID_INPUT", "pickupLocation.latitude must be between -90 and 90");
+      }
+      if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+        throw httpError(400, "INVALID_INPUT", "pickupLocation.longitude must be between -180 and 180");
+      }
+      result.pickupLocation = {
+        type: "Point",
+        coordinates: [lng, lat]
+      };
+    }
   }
 
   if (Object.hasOwn(body, "destinationGeofence")) {

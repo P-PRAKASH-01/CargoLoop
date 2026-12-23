@@ -1,0 +1,375 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import test from "node:test";
+import mongoose from "mongoose";
+import { MongoMemoryServer } from "mongodb-memory-server";
+import app from "../src/app.js";
+import { createAccessToken } from "../src/middleware/auth.js";
+import Shipment from "../src/models/Shipment.js";
+import User from "../src/models/User.js";
+import Vehicle from "../src/models/Vehicle.js";
+import {
+  computeBounds,
+  decodePolyline6,
+  parseRoutePreviewInput,
+  resolveValhallaCosting
+} from "../src/modules/route-intelligence/index.js";
+
+// Encodes [lat, lng] pairs into precision-6 polyline for test fixtures.
+function encodePolyline6(points) {
+  let prevLat = 0;
+  let prevLng = 0;
+  let out = "";
+
+  const encodeValue = (val) => {
+    let v = val < 0 ? ~(val << 1) : val << 1;
+    while (v >= 0x20) {
+      out += String.fromCharCode((0x20 | (v & 0x1f)) + 63);
+      v >>= 5;
+    }
+    out += String.fromCharCode(v + 63);
+  };
+
+  for (const [lat, lng] of points) {
+    const iLat = Math.round(lat * 1e6);
+    const iLng = Math.round(lng * 1e6);
+    encodeValue(iLat - prevLat);
+    encodeValue(iLng - prevLng);
+    prevLat = iLat;
+    prevLng = iLng;
+  }
+  return out;
+}
+
+test("decodePolyline6 and computeBounds decode precision-6 Valhalla shapes into GeoJSON [lng, lat]", () => {
+  const encoded = encodePolyline6([
+    [19.076, 72.8777],
+    [19.1, 72.9],
+    [28.6139, 77.209]
+  ]);
+  const coords = decodePolyline6(encoded);
+  assert.equal(coords.length, 3);
+  assert.deepEqual(coords[0], [72.8777, 19.076]);
+  assert.deepEqual(coords[2], [77.209, 28.6139]);
+
+  const bounds = computeBounds(coords);
+  assert.deepEqual(bounds, {
+    minLat: 19.076,
+    minLng: 72.8777,
+    maxLat: 28.6139,
+    maxLng: 77.209
+  });
+});
+
+test("resolveValhallaCosting distinguishes standard, generic_truck, and verified_truck profiles", () => {
+  const standard = resolveValhallaCosting(null);
+  assert.equal(standard.costing, "auto");
+  assert.equal(standard.profileMode, "standard");
+  assert.equal(standard.compatibilityStatus, "not_verified");
+
+  const van = resolveValhallaCosting({ type: "van" });
+  assert.equal(van.costing, "auto");
+  assert.equal(van.profileMode, "standard");
+
+  const genericTruck = resolveValhallaCosting({ type: "box_truck" });
+  assert.equal(genericTruck.costing, "truck");
+  assert.equal(genericTruck.profileMode, "generic_truck");
+  assert.equal(genericTruck.compatibilityStatus, "not_verified");
+  assert.equal(genericTruck.costingOptions, undefined);
+
+  const verifiedTruck = resolveValhallaCosting({
+    type: "semi_trailer",
+    verifiedSpecs: {
+      heightMeters: 4.1,
+      widthMeters: 2.55,
+      lengthMeters: 16.5,
+      grossWeightTons: 38,
+      axleLoadTons: 10,
+      axleCount: 5
+    }
+  });
+  assert.equal(verifiedTruck.costing, "truck");
+  assert.equal(verifiedTruck.profileMode, "verified_truck");
+  assert.equal(verifiedTruck.compatibilityStatus, "verified");
+  assert.deepEqual(verifiedTruck.costingOptions, {
+    truck: {
+      height: 4.1,
+      width: 2.55,
+      length: 16.5,
+      weight: 38,
+      axle_load: 10,
+      axle_count: 5
+    }
+  });
+});
+
+test("parseRoutePreviewInput rejects invalid coordinates, identical points, and unsupported fields", () => {
+  assert.throws(
+    () => parseRoutePreviewInput({
+      origin: { latitude: 95, longitude: 72 },
+      destination: { latitude: 28, longitude: 77 }
+    }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
+
+  assert.throws(
+    () => parseRoutePreviewInput({
+      origin: { latitude: 19.076, longitude: 72.8777 },
+      destination: { latitude: 19.076, longitude: 72.8777 }
+    }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
+
+  assert.throws(
+    () => parseRoutePreviewInput({
+      origin: { latitude: 19.076, longitude: 72.8777 },
+      destination: { latitude: 28.6139, longitude: 77.209 },
+      vehicleProfile: { type: "box_truck", capacityKg: 10000 }
+    }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
+});
+
+test("Route Intelligence API: auth, success, alternatives, provider failures, timeouts, and pickupLocation", async () => {
+  process.env.JWT_SECRET = "test-jwt-secret-that-is-at-least-32-bytes-long";
+  const prevValhallaUrl = process.env.VALHALLA_BASE_URL;
+  const prevValhallaTimeout = process.env.VALHALLA_TIMEOUT_MS;
+
+  const mongod = await MongoMemoryServer.create();
+  await mongoose.connect(mongod.getUri());
+
+  let valhallaBehavior = "ok";
+  let lastValhallaRequest = null;
+
+  const mockValhalla = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    lastValhallaRequest = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+    if (valhallaBehavior === "timeout") {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ trip: { legs: [] } }));
+      return;
+    }
+
+    if (valhallaBehavior === "error500") {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "internal" }));
+      return;
+    }
+
+    if (valhallaBehavior === "no_route") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error_code: 171, error: "No suitable edges near location" }));
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      trip: {
+        summary: { length: 1415.23, time: 82440 },
+        legs: [{
+          shape: encodePolyline6([
+            [19.076, 72.8777],
+            [23.0225, 72.5714],
+            [28.6139, 77.209]
+          ])
+        }]
+      },
+      alternates: [
+        {
+          trip: {
+            summary: { length: 1468.5, time: 86100 },
+            legs: [{
+              shape: encodePolyline6([
+                [19.076, 72.8777],
+                [22.7196, 75.8577],
+                [28.6139, 77.209]
+              ])
+            }]
+          }
+        }
+      ]
+    }));
+  });
+
+  await new Promise((resolve) => mockValhalla.listen(0, "127.0.0.1", resolve));
+  const valhallaOrigin = `http://127.0.0.1:${mockValhalla.address().port}`;
+
+  const httpServer = createServer(app);
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const apiOrigin = `http://127.0.0.1:${httpServer.address().port}`;
+
+  try {
+    const adminUser = await User.create({
+      name: "Admin User",
+      email: "ri-admin@example.com",
+      passwordHash: "hash-placeholder",
+      role: "admin",
+      sessionVersion: 1
+    });
+    const adminToken = createAccessToken(adminUser._id, adminUser.sessionVersion);
+
+    const vehicle = await Vehicle.create({
+      unitCode: "TRK-RI-01",
+      licensePlate: "MH12RI0001",
+      type: "box_truck",
+      capacityKg: 12000,
+      homeHub: "Mumbai"
+    });
+
+    // 1. Unauthenticated request -> 401
+    const unauthRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Unconfigured VALHALLA_BASE_URL -> 503
+    delete process.env.VALHALLA_BASE_URL;
+    const unconfRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(unconfRes.status, 503);
+    const unconfJson = await unconfRes.json();
+    assert.equal(unconfJson.error.code, "ROUTING_NOT_CONFIGURED");
+
+    // Configure mock Valhalla URL
+    process.env.VALHALLA_BASE_URL = valhallaOrigin;
+    process.env.VALHALLA_TIMEOUT_MS = "1000";
+
+    // 3. Invalid input -> 400
+    const invalidRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: "bad", longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(invalidRes.status, 400);
+
+    // 4. Success with vehicleId -> generic_truck + not_verified (never uses capacityKg as weight)
+    const okRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 },
+        vehicleProfile: { vehicleId: String(vehicle._id) },
+        includeAlternatives: true
+      })
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.success, true);
+    assert.equal(okJson.data.provider.name, "valhalla");
+    assert.equal(okJson.data.provider.costing, "truck");
+    assert.equal(okJson.data.provider.profileMode, "generic_truck");
+    assert.equal(okJson.data.provider.compatibilityStatus, "not_verified");
+    assert.equal(okJson.data.primaryRoute.geometry.type, "LineString");
+    assert.equal(okJson.data.primaryRoute.geometry.coordinates.length, 3);
+    assert.equal(okJson.data.primaryRoute.distanceKm, 1415.23);
+    assert.equal(okJson.data.primaryRoute.durationSeconds, 82440);
+    assert.equal(okJson.data.alternatives.length, 1);
+    assert.equal(lastValhallaRequest.costing_options, undefined);
+
+    // 5. Provider no-route -> 422
+    valhallaBehavior = "no_route";
+    const noRouteRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(noRouteRes.status, 422);
+
+    // 6. Provider 500 -> 502
+    valhallaBehavior = "error500";
+    const errRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(errRes.status, 502);
+
+    // 7. Provider timeout -> 504
+    valhallaBehavior = "timeout";
+    const timeoutRes = await fetch(`${apiOrigin}/api/route-intelligence/preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: { latitude: 19.076, longitude: 72.8777 },
+        destination: { latitude: 28.6139, longitude: 77.209 }
+      })
+    });
+    assert.equal(timeoutRes.status, 504);
+
+    // 8. Shipment pickupLocation: exact hub populates, unknown hub stays undefined (no hashed coords)
+    const knownRes = await fetch(`${apiOrigin}/api/shipments`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: "Mumbai Hub",
+        destination: "Unknown Warehouse Z99",
+        senderName: "Sender Co",
+        recipientName: "Recipient Co"
+      })
+    });
+    assert.equal(knownRes.status, 201);
+    const knownShipment = (await knownRes.json()).data.shipment;
+    assert.equal(knownShipment.pickupLocation.type, "Point");
+    assert.deepEqual(knownShipment.pickupLocation.coordinates, [72.8777, 19.076]);
+    assert.equal(knownShipment.destinationGeofence, undefined);
+
+    const saved = await Shipment.findById(knownShipment._id).lean();
+    assert.equal(saved.destinationGeofence, undefined);
+  } finally {
+    if (prevValhallaUrl === undefined) delete process.env.VALHALLA_BASE_URL;
+    else process.env.VALHALLA_BASE_URL = prevValhallaUrl;
+
+    if (prevValhallaTimeout === undefined) delete process.env.VALHALLA_TIMEOUT_MS;
+    else process.env.VALHALLA_TIMEOUT_MS = prevValhallaTimeout;
+
+    await new Promise((resolve) => mockValhalla.close(resolve));
+    await new Promise((resolve) => httpServer.close(resolve));
+    await mongoose.disconnect();
+    await mongod.stop();
+  }
+});
