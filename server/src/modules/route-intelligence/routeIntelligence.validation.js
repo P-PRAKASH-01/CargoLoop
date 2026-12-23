@@ -1,5 +1,6 @@
 import { httpError } from "../../utils/httpError.js";
 import { assertAllowedFields, requireObject, validateObjectIdField } from "../../utils/validation.js";
+import { isValidGeoJsonLineString } from "./utils/polyline.js";
 
 const VALID_VEHICLE_TYPES = new Set(["van", "box_truck", "semi_trailer", "reefer"]);
 const TOP_LEVEL_FIELDS = new Set(["origin", "destination", "vehicleProfile", "includeAlternatives"]);
@@ -72,5 +73,44 @@ export function parseRoutePreviewInput(body) {
     destination,
     vehicleProfile,
     includeAlternatives
+  };
+}
+
+const EVALUATE_FIELDS = new Set(["geometry", "vehicleLocation", "accuracyMeters", "thresholdMeters"]);
+
+/**
+ * Validates the POST /api/route-intelligence/evaluate request body.
+ */
+export function parseRouteEvaluateInput(body) {
+  requireObject(body);
+  assertAllowedFields(body, EVALUATE_FIELDS);
+
+  if (!isValidGeoJsonLineString(body.geometry)) {
+    throw httpError(400, "INVALID_INPUT", "geometry must be a valid GeoJSON LineString with [longitude, latitude] points");
+  }
+
+  const vehicleLocation = parseCoordinatePair(body.vehicleLocation, "vehicleLocation");
+
+  let accuracyMeters = null;
+  if (body.accuracyMeters !== undefined && body.accuracyMeters !== null) {
+    if (typeof body.accuracyMeters !== "number" || !Number.isFinite(body.accuracyMeters) || body.accuracyMeters < 0 || body.accuracyMeters > 50000) {
+      throw httpError(400, "INVALID_INPUT", "accuracyMeters must be a finite number between 0 and 50000");
+    }
+    accuracyMeters = body.accuracyMeters;
+  }
+
+  let thresholdMeters;
+  if (body.thresholdMeters !== undefined) {
+    if (typeof body.thresholdMeters !== "number" || !Number.isFinite(body.thresholdMeters) || body.thresholdMeters < 50 || body.thresholdMeters > 50000) {
+      throw httpError(400, "INVALID_INPUT", "thresholdMeters must be a finite number between 50 and 50000");
+    }
+    thresholdMeters = body.thresholdMeters;
+  }
+
+  return {
+    geometry: body.geometry,
+    vehicleLocation,
+    accuracyMeters,
+    ...(thresholdMeters !== undefined ? { thresholdMeters } : {})
   };
 }

@@ -7,6 +7,23 @@ import { parseId } from "../utils/validation.js";
 import { parseTraccarPayload } from "../validation/telemetry.js";
 
 export const STALE_TELEMETRY_MS = 15 * 60 * 1000;
+export const OFFLINE_TELEMETRY_MS = 60 * 60 * 1000;
+
+function hasValidCoordinates(location) {
+  const coords = location?.coordinates;
+  return (
+    Array.isArray(coords)
+    && coords.length === 2
+    && typeof coords[0] === "number"
+    && typeof coords[1] === "number"
+    && Number.isFinite(coords[0])
+    && Number.isFinite(coords[1])
+    && coords[0] >= -180
+    && coords[0] <= 180
+    && coords[1] >= -90
+    && coords[1] <= 90
+  );
+}
 
 /**
  * Ingests a decoded GPS position from Traccar with duplicate and out-of-order protection.
@@ -128,15 +145,24 @@ export async function listLiveVehicles(req, res) {
     .sort({ lastTelemetryAt: -1 })
     .lean();
 
-  const vehicles = rawVehicles.map((v) => {
-    const lastMs = v.lastTelemetryAt ? new Date(v.lastTelemetryAt).valueOf() : 0;
-    const isStale = !lastMs || nowMs - lastMs > STALE_TELEMETRY_MS;
-    return {
-      ...v,
-      isStale,
-      positionSource: isStale ? "last_known_gps" : "live_gps"
-    };
-  });
+  const vehicles = rawVehicles
+    .filter((v) => hasValidCoordinates(v.lastLocation))
+    .map((v) => {
+      const lastMs = v.lastTelemetryAt ? new Date(v.lastTelemetryAt).valueOf() : 0;
+      const ageMs = lastMs ? nowMs - lastMs : Infinity;
+      const isStale = !lastMs || ageMs > STALE_TELEMETRY_MS;
+      const connectionState = !lastMs || ageMs > OFFLINE_TELEMETRY_MS
+        ? "offline"
+        : isStale
+          ? "stale"
+          : "live";
+      return {
+        ...v,
+        isStale,
+        connectionState,
+        positionSource: isStale ? "last_known_gps" : "live_gps"
+      };
+    });
 
   res.json({ success: true, data: { vehicles } });
 }

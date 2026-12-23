@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  classifyVehicleTelemetry,
+  evaluateVehicleRouteProgress,
   extractShipmentEndpoints,
+  formatDistanceMeters,
   formatRouteDistance,
-  formatRouteDuration
+  formatRouteDuration,
+  isValidCoordinatePair,
+  isValidGeoJsonLineString
 } from "../src/lib/routeIntelligence.js";
 
 test("extractShipmentEndpoints requires verified provenance for both pickupLocation and destinationGeofence", () => {
@@ -58,4 +63,47 @@ test("formatRouteDuration and formatRouteDistance format values cleanly", () => 
 
   assert.equal(formatRouteDistance(1415.23), "1415.2 km");
   assert.equal(formatRouteDistance(null), "—");
+  assert.equal(formatDistanceMeters(420), "420 m");
+  assert.equal(formatDistanceMeters(1500), "1.5 km");
+});
+
+test("isValidGeoJsonLineString and classifyVehicleTelemetry validate coordinates and live/stale/offline states", () => {
+  assert.equal(isValidCoordinatePair([72.8777, 19.076]), true);
+  assert.equal(isValidCoordinatePair([19.076, 95.5]), false);
+  assert.equal(isValidGeoJsonLineString({ type: "LineString", coordinates: [[72.8, 19.0], [73.8, 18.5]] }), true);
+  assert.equal(isValidGeoJsonLineString(null), false);
+
+  const now = Date.now();
+  assert.equal(
+    classifyVehicleTelemetry({ lastLocation: { coordinates: [72.8, 19.0] }, lastTelemetryAt: new Date(now - 60_000) }, now).status,
+    "live"
+  );
+  assert.equal(
+    classifyVehicleTelemetry({ lastLocation: { coordinates: [72.8, 19.0] }, lastTelemetryAt: new Date(now - 25 * 60_000) }, now).status,
+    "stale"
+  );
+  assert.equal(
+    classifyVehicleTelemetry({ lastLocation: { coordinates: [72.8, 19.0] }, lastTelemetryAt: new Date(now - 90 * 60_000) }, now).status,
+    "offline"
+  );
+  assert.equal(
+    classifyVehicleTelemetry({ lastLocation: { coordinates: [999, 19.0] }, lastTelemetryAt: new Date(now) }, now).hasValidLocation,
+    false
+  );
+});
+
+test("evaluateVehicleRouteProgress handles unavailable route data and detects route deviation", () => {
+  assert.equal(
+    evaluateVehicleRouteProgress({ geometry: null, vehicleLocation: { latitude: 19.076, longitude: 72.8777 } }),
+    null
+  );
+
+  const res = evaluateVehicleRouteProgress({
+    geometry: { type: "LineString", coordinates: [[72.8777, 19.076], [73.0, 19.076]] },
+    vehicleLocation: { latitude: 19.096, longitude: 72.93885 },
+    thresholdMeters: 500
+  });
+  assert.equal(res.status, "deviated");
+  assert.equal(res.deviated, true);
+  assert.ok(res.progressRatio > 0.45 && res.progressRatio < 0.55);
 });

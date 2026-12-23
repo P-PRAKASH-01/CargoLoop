@@ -1,6 +1,7 @@
 import Vehicle from "../../models/Vehicle.js";
 import { httpError } from "../../utils/httpError.js";
 import { createRoutingProviderFromEnv } from "./providers/routingProvider.js";
+import { evaluateRouteDeviation } from "./utils/deviation.js";
 
 async function defaultFindVehicleById(vehicleId) {
   return Vehicle.findById(vehicleId).select("_id type").lean();
@@ -35,5 +36,22 @@ export async function previewRoute(
     destination: input.destination,
     vehicleProfile: effectiveProfile,
     includeAlternatives: input.includeAlternatives
+  });
+}
+
+/**
+ * Evaluates a live GPS position against a planned GeoJSON route.
+ */
+export function evaluateRoute(input, env = process.env) {
+  const configuredThreshold = Number(env.ROUTE_DEVIATION_THRESHOLD_METERS);
+  const defaultThreshold = Number.isFinite(configuredThreshold) && configuredThreshold >= 50 && configuredThreshold <= 50000
+    ? configuredThreshold
+    : 500;
+
+  return evaluateRouteDeviation({
+    geometry: input.geometry,
+    vehicleLocation: input.vehicleLocation,
+    accuracyMeters: input.accuracyMeters,
+    thresholdMeters: input.thresholdMeters ?? defaultThreshold
   });
 }

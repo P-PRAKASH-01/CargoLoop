@@ -69,3 +69,30 @@ export function computeBounds(coordinates) {
 
   return { minLat, minLng, maxLat, maxLng };
 }
+
+/**
+ * Validates a GeoJSON LineString geometry with [lng, lat] coordinates.
+ * @param {unknown} geometry
+ * @returns {boolean}
+ */
+export function isValidGeoJsonLineString(geometry) {
+  if (!geometry || typeof geometry !== "object" || geometry.type !== "LineString") {
+    return false;
+  }
+  if (!Array.isArray(geometry.coordinates) || geometry.coordinates.length < 2) {
+    return false;
+  }
+  return geometry.coordinates.every(
+    (coord) => Array.isArray(coord)
+      && coord.length === 2
+      && typeof coord[0] === "number"
+      && typeof coord[1] === "number"
+      && Number.isFinite(coord[0])
+      && Number.isFinite(coord[1])
+      && coord[0] >= -180
+      && coord[0] <= 180
+      && coord[1] >= -90
+      && coord[1] <= 90
+  );
+}
+

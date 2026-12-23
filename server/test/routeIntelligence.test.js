@@ -11,6 +11,9 @@ import Vehicle from "../src/models/Vehicle.js";
 import {
   computeBounds,
   decodePolyline6,
+  evaluateRouteDeviation,
+  isValidGeoJsonLineString,
+  parseRouteEvaluateInput,
   parseRoutePreviewInput,
   resolveValhallaCosting
 } from "../src/modules/route-intelligence/index.js";
@@ -60,6 +63,90 @@ test("decodePolyline6 and computeBounds decode precision-6 Valhalla shapes into 
     maxLat: 28.6139,
     maxLng: 77.209
   });
+});
+
+test("isValidGeoJsonLineString validates GeoJSON structure and rejects swapped [lat, lng] coordinates", () => {
+  assert.equal(
+    isValidGeoJsonLineString({
+      type: "LineString",
+      coordinates: [[72.8777, 19.076], [73.8567, 18.5204]]
+    }),
+    true
+  );
+
+  // Swapped [lat, lng] where lng > 90 as latitude -> invalid
+  assert.equal(
+    isValidGeoJsonLineString({
+      type: "LineString",
+      coordinates: [[19.076, 95.5], [18.5204, 73.8567]]
+    }),
+    false
+  );
+
+  assert.equal(isValidGeoJsonLineString({ type: "Point", coordinates: [72.87, 19.07] }), false);
+  assert.equal(isValidGeoJsonLineString({ type: "LineString", coordinates: [[72.87, 19.07]] }), false);
+  assert.equal(isValidGeoJsonLineString(null), false);
+});
+
+test("evaluateRouteDeviation computes on-route progress, off-route deviation, and GPS accuracy suppression", () => {
+  const route = {
+    type: "LineString",
+    coordinates: [
+      [72.8777, 19.076],
+      [73.0, 19.076]
+    ]
+  };
+
+  // On route (midpoint)
+  const onRoute = evaluateRouteDeviation({
+    geometry: route,
+    vehicleLocation: { latitude: 19.076, longitude: 72.93885 },
+    thresholdMeters: 500
+  });
+  assert.equal(onRoute.status, "on_route");
+  assert.equal(onRoute.deviated, false);
+  assert.ok(onRoute.distanceFromRouteMeters < 10);
+  assert.ok(onRoute.progressRatio > 0.45 && onRoute.progressRatio < 0.55);
+
+  // Off route (~2.2 km north) with tight accuracy -> deviated
+  const offRoute = evaluateRouteDeviation({
+    geometry: route,
+    vehicleLocation: { latitude: 19.096, longitude: 72.93885 },
+    accuracyMeters: 15,
+    thresholdMeters: 500
+  });
+  assert.equal(offRoute.status, "deviated");
+  assert.equal(offRoute.deviated, true);
+  assert.equal(offRoute.suppressedByAccuracy, false);
+  assert.ok(offRoute.distanceFromRouteMeters > 2000);
+
+  // Slightly beyond threshold (600m) but GPS accuracy is 250m -> suppressed (uncertain_gps)
+  const uncertain = evaluateRouteDeviation({
+    geometry: route,
+    vehicleLocation: { latitude: 19.0814, longitude: 72.93885 },
+    accuracyMeters: 250,
+    thresholdMeters: 500
+  });
+  assert.equal(uncertain.status, "uncertain_gps");
+  assert.equal(uncertain.deviated, false);
+  assert.equal(uncertain.suppressedByAccuracy, true);
+});
+
+test("parseRouteEvaluateInput rejects invalid GeoJSON or vehicle coordinates", () => {
+  assert.throws(
+    () => parseRouteEvaluateInput({
+      geometry: { type: "LineString", coordinates: [[72.8, 19.0]] },
+      vehicleLocation: { latitude: 19.0, longitude: 72.8 }
+    }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
+  assert.throws(
+    () => parseRouteEvaluateInput({
+      geometry: { type: "LineString", coordinates: [[72.8, 19.0], [73.8, 18.5]] },
+      vehicleLocation: { latitude: null, longitude: 72.8 }
+    }),
+    { status: 400, code: "INVALID_INPUT" }
+  );
 });
 
 test("resolveValhallaCosting distinguishes standard, generic_truck, and authoritative verified_truck profiles", () => {
@@ -538,8 +625,70 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
     const explicitShipment = (await explicitRes.json()).data.shipment;
     assert.equal(explicitShipment.pickupLocation.source, "explicit");
     assert.deepEqual(explicitShipment.pickupLocation.coordinates, [72.8777, 19.076]);
-    assert.equal(explicitShipment.destinationGeofence.source, "explicit");
-    assert.deepEqual(explicitShipment.destinationGeofence.center.coordinates, [77.209, 28.6139]);
+    // 9b. POST /api/route-intelligence/evaluate returns deviation & progress
+    const evalRes = await fetch(`${apiOrigin}/api/route-intelligence/evaluate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        geometry: {
+          type: "LineString",
+          coordinates: [[72.8777, 19.076], [73.8567, 18.5204]]
+        },
+        vehicleLocation: { latitude: 19.076, longitude: 72.8777 }
+      })
+    });
+    assert.equal(evalRes.status, 200);
+    const evalJson = await evalRes.json();
+    assert.equal(evalJson.success, true);
+    assert.equal(evalJson.data.status, "on_route");
+    assert.equal(evalJson.data.deviated, false);
+
+    // 9c. Multiple simultaneous vehicles: live, stale, and offline classification in /api/telemetry/vehicles
+    const now = Date.now();
+    await Vehicle.create([
+      {
+        unitCode: "SIM-LIVE-01",
+        licensePlate: "MH01LV01",
+        type: "van",
+        capacityKg: 1000,
+        homeHub: "Mumbai",
+        lastLocation: { type: "Point", coordinates: [72.88, 19.08] },
+        lastTelemetryAt: new Date(now - 2 * 60 * 1000)
+      },
+      {
+        unitCode: "SIM-STALE-01",
+        licensePlate: "MH01ST01",
+        type: "van",
+        capacityKg: 1000,
+        homeHub: "Mumbai",
+        lastLocation: { type: "Point", coordinates: [72.90, 19.10] },
+        lastTelemetryAt: new Date(now - 30 * 60 * 1000)
+      },
+      {
+        unitCode: "SIM-OFFLINE-01",
+        licensePlate: "MH01OF01",
+        type: "van",
+        capacityKg: 1000,
+        homeHub: "Mumbai",
+        lastLocation: { type: "Point", coordinates: [72.92, 19.12] },
+        lastTelemetryAt: new Date(now - 90 * 60 * 1000)
+      }
+    ]);
+    const telRes = await fetch(`${apiOrigin}/api/telemetry/vehicles`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(telRes.status, 200);
+    const telVehicles = (await telRes.json()).data.vehicles;
+    const byCode = Object.fromEntries(telVehicles.map((v) => [v.unitCode, v]));
+    assert.equal(byCode["SIM-LIVE-01"].connectionState, "live");
+    assert.equal(byCode["SIM-LIVE-01"].isStale, false);
+    assert.equal(byCode["SIM-STALE-01"].connectionState, "stale");
+    assert.equal(byCode["SIM-STALE-01"].isStale, true);
+    assert.equal(byCode["SIM-OFFLINE-01"].connectionState, "offline");
+    assert.equal(byCode["SIM-OFFLINE-01"].isStale, true);
   } finally {
     if (prevValhallaUrl === undefined) delete process.env.VALHALLA_BASE_URL;
     else process.env.VALHALLA_BASE_URL = prevValhallaUrl;

@@ -1,5 +1,5 @@
 import { httpError } from "../../../utils/httpError.js";
-import { computeBounds, decodePolyline6 } from "../utils/polyline.js";
+import { computeBounds, decodePolyline6, isValidGeoJsonLineString } from "../utils/polyline.js";
 
 const TRUCK_VEHICLE_TYPES = new Set(["box_truck", "semi_trailer", "reefer"]);
 
@@ -189,14 +189,14 @@ export function createValhallaAdapter({
       }
 
       const primaryRoute = normalizeValhallaTrip(payload.trip, "primary");
-      if (primaryRoute.geometry.coordinates.length < 2) {
-        throw httpError(422, "ROUTE_NOT_FOUND", "Routing provider returned an empty route geometry");
+      if (!isValidGeoJsonLineString(primaryRoute.geometry)) {
+        throw httpError(422, "ROUTE_NOT_FOUND", "Routing provider returned an invalid or empty route geometry");
       }
 
       const rawAlternates = Array.isArray(payload.alternates) ? payload.alternates : [];
       const alternatives = rawAlternates
         .map((alt, index) => normalizeValhallaTrip(alt?.trip || alt, `alt-${index + 1}`))
-        .filter((route) => route.geometry.coordinates.length >= 2);
+        .filter((route) => isValidGeoJsonLineString(route.geometry));
 
       return {
         provider: {

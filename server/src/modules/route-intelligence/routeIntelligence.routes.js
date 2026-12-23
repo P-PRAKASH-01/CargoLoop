@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { rateLimit } from "express-rate-limit";
 import { authenticate, authorize } from "../../middleware/auth.js";
-import { previewRouteHandler } from "./routeIntelligence.controller.js";
+import { evaluateRouteHandler, previewRouteHandler } from "./routeIntelligence.controller.js";
 
 const router = Router();
 
@@ -20,5 +20,6 @@ const previewLimiter = rateLimit({
 
 router.use(authenticate);
 router.post("/preview", authorize("admin", "agent"), previewLimiter, previewRouteHandler);
+router.post("/evaluate", authorize("admin", "agent"), previewLimiter, evaluateRouteHandler);
 
 export default router;

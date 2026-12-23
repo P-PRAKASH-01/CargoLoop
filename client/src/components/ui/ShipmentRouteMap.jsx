@@ -9,30 +9,25 @@ import {
   buildVehiclePopupLines
 } from "../../lib/mapPopups.js";
 import {
+  classifyVehicleTelemetry,
+  evaluateVehicleRouteProgress,
   extractShipmentEndpoints,
+  formatDistanceMeters,
   formatRouteDistance,
   formatRouteDuration,
+  isValidCoordinatePair,
+  isValidGeoJsonLineString,
   requestRoutePreview
 } from "../../lib/routeIntelligence.js";
 
 const DEFAULT_CENTER = [20.5937, 78.9629];
 const DEFAULT_ZOOM = 5;
-const STALE_TELEMETRY_MS = 15 * 60 * 1000;
-
-function isVehicleStale(vehicle) {
-  if (!vehicle) return true;
-  if (typeof vehicle.isStale === "boolean") return vehicle.isStale;
-  const lastMs = vehicle.lastTelemetryAt ? new Date(vehicle.lastTelemetryAt).valueOf() : 0;
-  return !lastMs || Date.now() - lastMs > STALE_TELEMETRY_MS;
-}
 
 function toLatLngs(geometry) {
-  if (!geometry || geometry.type !== "LineString" || !Array.isArray(geometry.coordinates)) {
+  if (!isValidGeoJsonLineString(geometry)) {
     return [];
   }
-  return geometry.coordinates
-    .filter((c) => Array.isArray(c) && c.length === 2 && Number.isFinite(c[0]) && Number.isFinite(c[1]))
-    .map(([lng, lat]) => [lat, lng]);
+  return geometry.coordinates.map(([lng, lat]) => [lat, lng]);
 }
 
 export default function ShipmentRouteMap({
@@ -45,27 +40,47 @@ export default function ShipmentRouteMap({
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const routeLayerRef = useRef(null);
+  const breadcrumbLayerRef = useRef(null);
+  const deviationLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
   const lastFitKeyRef = useRef("");
 
   const endpoints = useMemo(() => extractShipmentEndpoints(shipment), [shipment]);
   const [manualPickup, setManualPickup] = useState(null);
   const [manualDestination, setManualDestination] = useState(null);
+  const [recalcFromGps, setRecalcFromGps] = useState(false);
   const [pickingMode, setPickingMode] = useState(null); // "pickup" | "destination" | null
   const [savingCoords, setSavingCoords] = useState(false);
+
+  const [layers, setLayers] = useState({
+    plannedRoute: true,
+    alternatives: true,
+    breadcrumbs: true,
+    endpoints: true,
+    deviation: true
+  });
 
   const [routeData, setRouteData] = useState(null);
   const [selectedRouteId, setSelectedRouteId] = useState("primary");
   const [routeLoading, setRouteLoading] = useState(false);
   const [routeError, setRouteError] = useState("");
+  const [breadcrumbs, setBreadcrumbs] = useState([]);
 
-  const activeOrigin = manualPickup || endpoints.origin;
-  const activeDestination = manualDestination || endpoints.destination;
   const vehicle = liveVehicle || shipment?.dispatch?.vehicle || null;
+  const telemetryState = useMemo(() => classifyVehicleTelemetry(vehicle), [vehicle]);
+  const gpsOrigin = useMemo(() => {
+    if (!telemetryState.hasValidLocation) return null;
+    const [lng, lat] = vehicle.lastLocation.coordinates;
+    return { latitude: lat, longitude: lng };
+  }, [telemetryState.hasValidLocation, vehicle]);
+
+  const activeOrigin = recalcFromGps && gpsOrigin ? gpsOrigin : (manualPickup || endpoints.origin);
+  const activeDestination = manualDestination || endpoints.destination;
 
   useEffect(() => {
     setManualPickup(null);
     setManualDestination(null);
+    setRecalcFromGps(false);
     setPickingMode(null);
     lastFitKeyRef.current = "";
   }, [shipment?._id]);
@@ -85,6 +100,8 @@ export default function ShipmentRouteMap({
     }).addTo(map);
 
     routeLayerRef.current = L.layerGroup().addTo(map);
+    breadcrumbLayerRef.current = L.layerGroup().addTo(map);
+    deviationLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
@@ -104,6 +121,7 @@ export default function ShipmentRouteMap({
       const lat = Number(event.latlng.lat.toFixed(6));
       const lng = Number(event.latlng.lng.toFixed(6));
       if (pickingMode === "pickup") {
+        setRecalcFromGps(false);
         setManualPickup({ latitude: lat, longitude: lng });
       } else if (pickingMode === "destination") {
         setManualDestination({ latitude: lat, longitude: lng });
@@ -117,7 +135,36 @@ export default function ShipmentRouteMap({
     };
   }, [pickingMode]);
 
-  // Fetch route preview whenever verified origin + destination exist
+  // Fetch historical GPS breadcrumbs for the assigned vehicle (strictly separate from planned route)
+  useEffect(() => {
+    const vehicleId = vehicle?._id;
+    if (!vehicleId) {
+      setBreadcrumbs([]);
+      return undefined;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    apiRequest(`/telemetry/vehicles/${vehicleId}/history?limit=100`, { signal: controller.signal })
+      .then((data) => {
+        if (!active) return;
+        const points = (data?.points || [])
+          .map((p) => p.location?.coordinates)
+          .filter(isValidCoordinatePair)
+          .map(([lng, lat]) => [lat, lng]);
+        setBreadcrumbs(points);
+      })
+      .catch(() => {
+        if (active) setBreadcrumbs([]);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [vehicle?._id, vehicle?.lastTelemetryAt]);
+
+  // Fetch road-network route preview whenever verified origin + destination exist
   useEffect(() => {
     if (!activeOrigin || !activeDestination) {
       setRouteData(null);
@@ -146,6 +193,11 @@ export default function ShipmentRouteMap({
     )
       .then((data) => {
         if (!active) return;
+        if (!isValidGeoJsonLineString(data?.primaryRoute?.geometry)) {
+          setRouteData(null);
+          setRouteError("Routing provider returned an invalid route geometry.");
+          return;
+        }
         setRouteData(data);
         setSelectedRouteId("primary");
       })
@@ -171,173 +223,253 @@ export default function ShipmentRouteMap({
     vehicle?.type
   ]);
 
-  // Render routes, pickup, destination geofence, and live GPS vehicle
+  const allRoutes = useMemo(
+    () => (routeData ? [routeData.primaryRoute, ...(routeData.alternatives || [])].filter(Boolean) : []),
+    [routeData]
+  );
+  const selectedRoute = useMemo(
+    () => allRoutes.find((r) => r.id === selectedRouteId) || routeData?.primaryRoute || null,
+    [allRoutes, selectedRouteId, routeData]
+  );
+
+  const deviationInfo = useMemo(() => {
+    if (!selectedRoute?.geometry || !gpsOrigin) return null;
+    return evaluateVehicleRouteProgress({
+      geometry: selectedRoute.geometry,
+      vehicleLocation: gpsOrigin,
+      accuracyMeters: vehicle?.accuracyMeters ?? null,
+      thresholdMeters: 500
+    });
+  }, [selectedRoute?.geometry, gpsOrigin, vehicle?.accuracyMeters]);
+
+  // Render independent layers
   useEffect(() => {
     const map = mapRef.current;
     const routeLayer = routeLayerRef.current;
+    const breadcrumbLayer = breadcrumbLayerRef.current;
+    const deviationLayer = deviationLayerRef.current;
     const markersLayer = markersLayerRef.current;
-    if (!map || !routeLayer || !markersLayer) return;
+    if (!map || !routeLayer || !breadcrumbLayer || !deviationLayer || !markersLayer) return;
 
     routeLayer.clearLayers();
+    breadcrumbLayer.clearLayers();
+    deviationLayer.clearLayers();
     markersLayer.clearLayers();
+
     const boundsPoints = [];
 
-    // 1. Alternative routes (dashed slate)
-    const alternatives = routeData?.alternatives || [];
-    for (const alt of alternatives) {
-      const latLngs = toLatLngs(alt.geometry);
-      if (latLngs.length < 2) continue;
-      const isSelected = selectedRouteId === alt.id;
-      const line = L.polyline(latLngs, {
-        color: isSelected ? "#0284c7" : "#64748b",
-        weight: isSelected ? 4.5 : 3,
-        opacity: isSelected ? 0.9 : 0.65,
-        dashArray: "7 6"
-      });
-      line.bindPopup(
-        buildPopupElement(`Alternative Route (${alt.id})`, [
-          `Distance: ${formatRouteDistance(alt.distanceKm)}`,
-          `Est. Duration: ${formatRouteDuration(alt.durationSeconds)}`
-        ])
-      );
-      line.on("click", () => setSelectedRouteId(alt.id));
-      line.addTo(routeLayer);
-      boundsPoints.push(...latLngs);
-    }
+    // 1. Planned & Alternative Routes (never straight-line fallback)
+    if (layers.plannedRoute && routeData) {
+      if (layers.alternatives) {
+        for (const alt of routeData.alternatives || []) {
+          const latLngs = toLatLngs(alt.geometry);
+          if (latLngs.length < 2) continue;
+          const isSelected = selectedRouteId === alt.id;
+          const line = L.polyline(latLngs, {
+            color: isSelected ? "#0284c7" : "#64748b",
+            weight: isSelected ? 4.5 : 3,
+            opacity: isSelected ? 0.9 : 0.65,
+            dashArray: "7 6"
+          });
+          line.bindPopup(
+            buildPopupElement(`Alternative Route (${alt.id})`, [
+              `Distance: ${formatRouteDistance(alt.distanceKm)}`,
+              `Est. Duration: ${formatRouteDuration(alt.durationSeconds)}`
+            ])
+          );
+          line.on("click", () => setSelectedRouteId(alt.id));
+          line.addTo(routeLayer);
+          if (isSelected) boundsPoints.push(...latLngs);
+        }
+      }
 
-    // 2. Primary planned route (solid indigo)
-    if (routeData?.primaryRoute) {
-      const primaryLatLngs = toLatLngs(routeData.primaryRoute.geometry);
-      if (primaryLatLngs.length >= 2) {
-        const isSelected = selectedRouteId === "primary";
-        const primaryLine = L.polyline(primaryLatLngs, {
-          color: "#4f46e5",
-          weight: isSelected ? 5 : 3.5,
-          opacity: isSelected ? 0.95 : 0.65
-        });
-        primaryLine.bindPopup(
-          buildPopupElement("Planned Route", [
-            `Distance: ${formatRouteDistance(routeData.primaryRoute.distanceKm)}`,
-            `Est. Duration: ${formatRouteDuration(routeData.primaryRoute.durationSeconds)}`,
-            `Profile: ${routeData.provider?.profileMode || "standard"}`
-          ])
-        );
-        primaryLine.on("click", () => setSelectedRouteId("primary"));
-        primaryLine.addTo(routeLayer);
-        boundsPoints.push(...primaryLatLngs);
+      if (routeData.primaryRoute) {
+        const primaryLatLngs = toLatLngs(routeData.primaryRoute.geometry);
+        if (primaryLatLngs.length >= 2) {
+          const isSelected = selectedRouteId === "primary";
+          const primaryLine = L.polyline(primaryLatLngs, {
+            color: "#4f46e5",
+            weight: isSelected ? 5 : 3.5,
+            opacity: isSelected ? 0.95 : 0.55
+          });
+          primaryLine.bindPopup(
+            buildPopupElement("Planned Route", [
+              `Distance: ${formatRouteDistance(routeData.primaryRoute.distanceKm)}`,
+              `Est. Duration: ${formatRouteDuration(routeData.primaryRoute.durationSeconds)}`,
+              `Profile: ${routeData.provider?.profileMode || "standard"} (${routeData.provider?.compatibilityStatus || "not_verified"})`
+            ])
+          );
+          primaryLine.on("click", () => setSelectedRouteId("primary"));
+          primaryLine.addTo(routeLayer);
+          if (isSelected) boundsPoints.push(...primaryLatLngs);
+        }
       }
     }
 
-    // 3. Pickup location marker (emerald)
-    if (activeOrigin) {
-      const pickupLatLng = [activeOrigin.latitude, activeOrigin.longitude];
-      const pickupMarker = L.circleMarker(pickupLatLng, {
-        radius: 8,
-        color: "#065f46",
-        fillColor: "#10b981",
-        fillOpacity: 0.95,
-        weight: 2.5
-      });
-      pickupMarker
-        .bindTooltip(buildTooltipElement(`Pickup: ${shipment?.origin || "Origin"}`), {
-          permanent: true,
-          direction: "top",
-          offset: [0, -8]
-        })
-        .bindPopup(
-          buildPopupElement("Pickup Location", [
-            shipment?.origin || "Selected origin",
-            `Coords: ${activeOrigin.latitude.toFixed(4)}, ${activeOrigin.longitude.toFixed(4)}`,
-            manualPickup ? "Source: Map selection (unsaved)" : "Source: Verified shipment origin"
-          ])
-        )
-        .addTo(markersLayer);
-      boundsPoints.push(pickupLatLng);
-    }
-
-    // 4. Delivery destination marker & geofence (orange/red)
-    if (activeDestination) {
-      const destLatLng = [activeDestination.latitude, activeDestination.longitude];
-      const radius = shipment?.destinationGeofence?.radiusMeters || 500;
-      const entered = manualDestination ? false : Boolean(shipment?.destinationGeofence?.enteredAt);
-
-      L.circle(destLatLng, {
-        radius,
-        color: entered ? "#10b981" : "#f97316",
-        fillColor: entered ? "#10b981" : "#f97316",
-        fillOpacity: 0.12,
-        weight: 1.5
+    // 2. Actual GPS Breadcrumb History (strictly separate from planned route)
+    if (layers.breadcrumbs && breadcrumbs.length > 1) {
+      L.polyline(breadcrumbs, {
+        color: "#0ea5e9",
+        weight: 3.5,
+        opacity: 0.85
       })
-        .bindPopup(buildPopupElement(shipment?.trackingNumber || "Destination", buildGeofencePopupLines(shipment)))
-        .addTo(markersLayer);
-
-      const destMarker = L.circleMarker(destLatLng, {
-        radius: 8,
-        color: "#991b1b",
-        fillColor: "#ef4444",
-        fillOpacity: 0.95,
-        weight: 2.5
-      });
-      destMarker
-        .bindTooltip(buildTooltipElement(`Delivery: ${shipment?.destination || "Destination"}`), {
-          permanent: true,
-          direction: "top",
-          offset: [0, -8]
-        })
-        .bindPopup(
-          buildPopupElement("Delivery Destination", [
-            shipment?.destination || "Destination",
-            `Coords: ${activeDestination.latitude.toFixed(4)}, ${activeDestination.longitude.toFixed(4)}`
-          ])
-        )
-        .addTo(markersLayer);
-      boundsPoints.push(destLatLng);
+        .bindPopup(buildPopupElement("Actual GPS Breadcrumbs", [`${breadcrumbs.length} recorded GPS points`]))
+        .addTo(breadcrumbLayer);
+      boundsPoints.push(...breadcrumbs);
     }
 
-    // 5. Live GPS vehicle position (from Traccar/Socket.IO)
-    const vehicleCoords = vehicle?.lastLocation?.coordinates;
-    if (Array.isArray(vehicleCoords) && vehicleCoords.length === 2) {
-      const [vLng, vLat] = vehicleCoords;
-      const stale = isVehicleStale(vehicle);
-      const gpsLatLng = [vLat, vLng];
-      const gpsMarker = L.circleMarker(gpsLatLng, {
+    // 3. Pickup & Delivery Destination markers
+    if (layers.endpoints) {
+      const originToShow = manualPickup || endpoints.origin;
+      if (originToShow) {
+        const pickupLatLng = [originToShow.latitude, originToShow.longitude];
+        L.circleMarker(pickupLatLng, {
+          radius: 8,
+          color: "#065f46",
+          fillColor: "#10b981",
+          fillOpacity: 0.95,
+          weight: 2.5
+        })
+          .bindTooltip(buildTooltipElement(`Pickup: ${shipment?.origin || "Origin"}`), {
+            permanent: true,
+            direction: "top",
+            offset: [0, -8]
+          })
+          .bindPopup(
+            buildPopupElement("Pickup Location", [
+              shipment?.origin || "Selected origin",
+              `Coords: ${originToShow.latitude.toFixed(4)}, ${originToShow.longitude.toFixed(4)}`,
+              manualPickup ? "Source: Map selection (unsaved)" : "Source: Verified shipment origin"
+            ])
+          )
+          .addTo(markersLayer);
+        boundsPoints.push(pickupLatLng);
+      }
+
+      if (activeDestination) {
+        const destLatLng = [activeDestination.latitude, activeDestination.longitude];
+        const radius = shipment?.destinationGeofence?.radiusMeters || 500;
+        const entered = manualDestination ? false : Boolean(shipment?.destinationGeofence?.enteredAt);
+
+        L.circle(destLatLng, {
+          radius,
+          color: entered ? "#10b981" : "#f97316",
+          fillColor: entered ? "#10b981" : "#f97316",
+          fillOpacity: 0.12,
+          weight: 1.5
+        })
+          .bindPopup(buildPopupElement(shipment?.trackingNumber || "Destination", buildGeofencePopupLines(shipment)))
+          .addTo(markersLayer);
+
+        L.circleMarker(destLatLng, {
+          radius: 8,
+          color: "#991b1b",
+          fillColor: "#ef4444",
+          fillOpacity: 0.95,
+          weight: 2.5
+        })
+          .bindTooltip(buildTooltipElement(`Delivery: ${shipment?.destination || "Destination"}`), {
+            permanent: true,
+            direction: "top",
+            offset: [0, -8]
+          })
+          .bindPopup(
+            buildPopupElement("Delivery Destination", [
+              shipment?.destination || "Destination",
+              `Coords: ${activeDestination.latitude.toFixed(4)}, ${activeDestination.longitude.toFixed(4)}`
+            ])
+          )
+          .addTo(markersLayer);
+        boundsPoints.push(destLatLng);
+      }
+    }
+
+    // 4. Current Vehicle GPS Position & Route Deviation Indicator
+    if (gpsOrigin) {
+      const gpsLatLng = [gpsOrigin.latitude, gpsOrigin.longitude];
+      const status = telemetryState.status;
+      const color = status === "live" ? "#0f172a" : "#475569";
+      const fillColor = status === "live" ? "#f97316" : status === "stale" ? "#94a3b8" : "#cbd5e1";
+
+      L.circleMarker(gpsLatLng, {
         radius: 9,
-        color: stale ? "#475569" : "#0f172a",
-        fillColor: stale ? "#94a3b8" : "#f97316",
+        color,
+        fillColor,
         fillOpacity: 0.95,
-        dashArray: stale ? "3 3" : undefined,
+        dashArray: status === "live" ? undefined : "3 3",
         weight: 2.5
-      });
-      gpsMarker
+      })
         .bindTooltip(
-          buildTooltipElement(stale ? `GPS: ${vehicle.unitCode} (stale)` : `Live GPS: ${vehicle.unitCode}`),
+          buildTooltipElement(
+            status === "live"
+              ? `Live GPS: ${vehicle.unitCode}`
+              : `${status === "offline" ? "Offline" : "Stale"} GPS: ${vehicle.unitCode}`
+          ),
           { permanent: true, direction: "bottom", offset: [0, 8] }
         )
-        .bindPopup(buildPopupElement(`Vehicle ${vehicle.unitCode}`, buildVehiclePopupLines(vehicle, { stale })))
+        .bindPopup(
+          buildPopupElement(
+            `Vehicle ${vehicle.unitCode}`,
+            buildVehiclePopupLines(vehicle, { stale: telemetryState.isStale })
+          )
+        )
         .addTo(markersLayer);
       boundsPoints.push(gpsLatLng);
+
+      if (layers.deviation && deviationInfo?.deviated && deviationInfo.nearestRoutePoint) {
+        const nearestLatLng = [
+          deviationInfo.nearestRoutePoint.latitude,
+          deviationInfo.nearestRoutePoint.longitude
+        ];
+        L.polyline([gpsLatLng, nearestLatLng], {
+          color: "#dc2626",
+          weight: 2.5,
+          dashArray: "5 5"
+        })
+          .bindPopup(
+            buildPopupElement("Route Deviation", [
+              `Off route by ${formatDistanceMeters(deviationInfo.distanceFromRouteMeters)}`,
+              `Threshold: ${formatDistanceMeters(deviationInfo.thresholdMeters)}`
+            ])
+          )
+          .addTo(deviationLayer);
+      }
     }
 
     const fitKey = [
       shipment?._id || "",
       selectedRouteId,
+      recalcFromGps ? "gps" : "origin",
       routeData?.primaryRoute?.geometry?.coordinates?.length || 0,
-      routeData?.alternatives?.length || 0,
       activeOrigin ? `${activeOrigin.latitude},${activeOrigin.longitude}` : "",
       activeDestination ? `${activeDestination.latitude},${activeDestination.longitude}` : ""
     ].join("|");
 
-    const activeRoute = [routeData?.primaryRoute, ...(routeData?.alternatives || [])]
-      .filter(Boolean)
-      .find((r) => r.id === selectedRouteId) || routeData?.primaryRoute;
-    const activeRouteLatLngs = activeRoute ? toLatLngs(activeRoute.geometry) : [];
+    const activeRouteLatLngs = selectedRoute ? toLatLngs(selectedRoute.geometry) : [];
     const targetBounds = activeRouteLatLngs.length >= 2 ? activeRouteLatLngs : boundsPoints;
 
     if (targetBounds.length > 0 && lastFitKeyRef.current !== fitKey) {
       map.fitBounds(targetBounds, { padding: [40, 40], maxZoom: 14 });
       lastFitKeyRef.current = fitKey;
     }
-  }, [routeData, selectedRouteId, activeOrigin, activeDestination, vehicle, shipment, manualPickup]);
+  }, [
+    layers,
+    routeData,
+    selectedRoute,
+    selectedRouteId,
+    breadcrumbs,
+    endpoints.origin,
+    manualPickup,
+    manualDestination,
+    activeOrigin,
+    activeDestination,
+    gpsOrigin,
+    telemetryState,
+    deviationInfo,
+    vehicle,
+    shipment,
+    recalcFromGps
+  ]);
 
   async function handleSaveCoordinates() {
     if ((!manualPickup && !manualDestination) || !shipment?._id) return;
@@ -369,11 +501,6 @@ export default function ShipmentRouteMap({
     }
   }
 
-  const allRoutes = routeData
-    ? [routeData.primaryRoute, ...(routeData.alternatives || [])]
-    : [];
-  const selectedRoute = allRoutes.find((r) => r.id === selectedRouteId) || routeData?.primaryRoute || null;
-
   return (
     <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
@@ -390,14 +517,44 @@ export default function ShipmentRouteMap({
           {vehicle && (
             <span
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                socketConnected ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                socketConnected && telemetryState.status === "live"
+                  ? "bg-emerald-100 text-emerald-800"
+                  : telemetryState.status === "offline"
+                    ? "bg-slate-200 text-slate-700"
+                    : "bg-amber-100 text-amber-800"
               }`}
             >
               <span
-                className={`h-2 w-2 rounded-full ${socketConnected ? "bg-emerald-500" : "bg-amber-500"}`}
+                className={`h-2 w-2 rounded-full ${
+                  socketConnected && telemetryState.status === "live"
+                    ? "bg-emerald-500"
+                    : telemetryState.status === "offline"
+                      ? "bg-slate-500"
+                      : "bg-amber-500"
+                }`}
               />
-              {socketConnected ? "Live GPS Connected" : "Live GPS Disconnected"}
+              {!socketConnected
+                ? "Live GPS Disconnected"
+                : telemetryState.status === "live"
+                  ? "Live GPS Connected"
+                  : telemetryState.status === "stale"
+                    ? "GPS Stale (>15m)"
+                    : "GPS Offline"}
             </span>
+          )}
+
+          {gpsOrigin && activeDestination && (
+            <button
+              type="button"
+              onClick={() => setRecalcFromGps((v) => !v)}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                recalcFromGps
+                  ? "border-indigo-600 bg-indigo-50 text-indigo-800"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {recalcFromGps ? "Using Live GPS Origin" : "Recalculate from Live GPS"}
+            </button>
           )}
 
           <button
@@ -437,6 +594,31 @@ export default function ShipmentRouteMap({
         </div>
       </div>
 
+      {/* Independent layer toggles */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-2 text-xs">
+        <span className="font-semibold text-slate-500">Layers:</span>
+        {[
+          ["plannedRoute", "Planned Route"],
+          ["alternatives", "Alternatives"],
+          ["breadcrumbs", "GPS Breadcrumbs"],
+          ["endpoints", "Pickup / Dest"],
+          ["deviation", "Deviation"]
+        ].map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
+            className={`rounded-md px-2.5 py-1 font-medium transition ${
+              layers[key]
+                ? "bg-slate-900 text-white"
+                : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {!activeDestination && (
         <div className="border-b border-amber-100 bg-amber-50 px-5 py-2.5 text-xs text-amber-800">
           {endpoints.hasUnverifiedDestination
@@ -467,7 +649,7 @@ export default function ShipmentRouteMap({
         />
         {routeLoading && (
           <div className="pointer-events-none absolute right-3 top-3 z-[400] rounded-lg bg-white/95 px-3 py-1.5 text-xs font-medium text-slate-700 shadow">
-            Calculating route preview…
+            Calculating road route…
           </div>
         )}
       </div>
@@ -481,6 +663,9 @@ export default function ShipmentRouteMap({
             <span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-slate-500" /> Alternative
           </span>
           <span className="flex items-center gap-1.5">
+            <span className="inline-block h-1 w-4 rounded bg-sky-500" /> GPS History
+          </span>
+          <span className="flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-emerald-800" /> Pickup
           </span>
           <span className="flex items-center gap-1.5">
@@ -491,19 +676,44 @@ export default function ShipmentRouteMap({
           </span>
         </div>
 
-        {selectedRoute && (
-          <div className="flex flex-wrap items-center gap-3 font-medium text-slate-800">
-            <span>
-              Distance: <strong className="tabular-nums">{formatRouteDistance(selectedRoute.distanceKm)}</strong>
-            </span>
-            <span>
-              ETA: <strong className="tabular-nums">{formatRouteDuration(selectedRoute.durationSeconds)}</strong>
-            </span>
-            <span className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-              Profile: {routeData?.provider?.profileMode} ({routeData?.provider?.compatibilityStatus})
-            </span>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3 font-medium text-slate-800">
+          {selectedRoute && (
+            <>
+              <span>
+                Distance: <strong className="tabular-nums">{formatRouteDistance(selectedRoute.distanceKm)}</strong>
+              </span>
+              <span>
+                ETA: <strong className="tabular-nums">{formatRouteDuration(selectedRoute.durationSeconds)}</strong>
+              </span>
+              <span className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                Profile: {routeData?.provider?.profileMode} ({routeData?.provider?.compatibilityStatus})
+              </span>
+            </>
+          )}
+
+          {deviationInfo && (
+            <>
+              <span>
+                GPS Progress: <strong className="tabular-nums">{Math.round(deviationInfo.progressRatio * 100)}%</strong>
+              </span>
+              <span
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                  deviationInfo.status === "deviated"
+                    ? "bg-rose-100 text-rose-800"
+                    : deviationInfo.status === "uncertain_gps"
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-emerald-100 text-emerald-800"
+                }`}
+              >
+                {deviationInfo.status === "deviated"
+                  ? `Off Route (${formatDistanceMeters(deviationInfo.distanceFromRouteMeters)})`
+                  : deviationInfo.status === "uncertain_gps"
+                    ? `GPS Accuracy Low (${formatDistanceMeters(deviationInfo.distanceFromRouteMeters)})`
+                    : `On Route (${formatDistanceMeters(deviationInfo.distanceFromRouteMeters)})`}
+              </span>
+            </>
+          )}
+        </div>
       </div>
     </section>
   );
