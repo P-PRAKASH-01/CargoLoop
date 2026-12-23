@@ -240,6 +240,72 @@ export function buildVerifiedShipmentsRouteKey(verifiedItems = []) {
 }
 
 /**
+ * Computes a deterministic fingerprint for a normalized route geometry so
+ * viewport fitting detects path changes even when coordinate count is identical.
+ */
+export function buildRouteGeometryFingerprint(route) {
+  if (!route || !isValidGeoJsonLineString(route.geometry)) {
+    return "invalid";
+  }
+  const coords = route.geometry.coordinates;
+  const first = coords[0];
+  const mid = coords[Math.floor(coords.length / 2)];
+  const last = coords[coords.length - 1];
+  const b = route.bounds
+    ? `${route.bounds.minLat},${route.bounds.minLng},${route.bounds.maxLat},${route.bounds.maxLng}`
+    : "nobounds";
+  return `${coords.length}:${route.distanceMeters ?? 0}:${b}:${first.join(",")}|${mid.join(",")}|${last.join(",")}`;
+}
+
+/**
+ * Removes cached routes whose endpoint coordinates have changed or that are no
+ * longer in the active verified selection, while preserving unaffected routes.
+ */
+export function pruneStalePlannedRoutes(prevRoutesByShipment = {}, verifiedItems = []) {
+  const next = {};
+  for (const { shipment, endpoints } of verifiedItems) {
+    const endpointKey = `${endpoints.origin.latitude},${endpoints.origin.longitude}->${endpoints.destination.latitude},${endpoints.destination.longitude}`;
+    const existing = prevRoutesByShipment[shipment._id];
+    if (existing && existing.endpointKey === endpointKey && isValidGeoJsonLineString(existing.route?.geometry)) {
+      next[shipment._id] = existing;
+    }
+  }
+  return next;
+}
+
+/**
+ * Guards asynchronous requests (such as rapid vehicle breadcrumb selections)
+ * by aborting obsolete in-flight requests and checking sequence ownership.
+ */
+export function createLatestRequestController() {
+  let latestToken = 0;
+  let activeController = null;
+
+  return {
+    begin() {
+      if (activeController) {
+        activeController.abort();
+      }
+      latestToken += 1;
+      const token = latestToken;
+      activeController = new AbortController();
+      return {
+        token,
+        signal: activeController.signal,
+        isCurrent: () => token === latestToken
+      };
+    },
+    abort() {
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+      latestToken += 1;
+    }
+  };
+}
+
+/**
  * Extracts verified pickup and destination coordinates from a shipment record.
  * Returns null for missing or unverified/legacy-fallback coordinates; never fabricates coordinates.
  */

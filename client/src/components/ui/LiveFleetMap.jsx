@@ -9,8 +9,10 @@ import {
   buildVehiclePopupLines
 } from "../../lib/mapPopups.js";
 import {
+  buildRouteGeometryFingerprint,
   buildVerifiedShipmentsRouteKey,
   classifyVehicleTelemetry,
+  createLatestRequestController,
   evaluateVehicleRouteProgress,
   formatDistanceMeters,
   formatRouteDistance,
@@ -18,6 +20,7 @@ import {
   isValidCoordinatePair,
   isValidGeoJsonLineString,
   MAX_CONCURRENT_FLEET_ROUTES,
+  pruneStalePlannedRoutes,
   requestRoutePreview,
   selectShipmentsForRouteLoading
 } from "../../lib/routeIntelligence.js";
@@ -34,6 +37,9 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
   const deviationLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
   const lastFitKeyRef = useRef("");
+  const userInteractedRef = useRef(false);
+  const programmaticFitRef = useRef(false);
+  const breadcrumbReqCtrlRef = useRef(null);
 
   const [selectedVehicle, setSelectedVehicle] = useState(null);
   const [selectedBreadcrumbs, setSelectedBreadcrumbs] = useState({ vehicleId: null, points: [] });
@@ -47,7 +53,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
     deviation: true
   });
 
-  // Initialize Leaflet map once
+  // Initialize Leaflet map once and track manual user pan/zoom
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -61,14 +67,26 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
       maxZoom: 19
     }).addTo(map);
 
+    const markUserInteraction = () => {
+      if (!programmaticFitRef.current) {
+        userInteractedRef.current = true;
+      }
+    };
+    map.on("dragstart", markUserInteraction);
+    map.on("zoomstart", markUserInteraction);
+
     geofenceLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
     breadcrumbLayerRef.current = L.layerGroup().addTo(map);
     deviationLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
+    breadcrumbReqCtrlRef.current = createLatestRequestController();
 
     return () => {
+      breadcrumbReqCtrlRef.current?.abort();
+      map.off("dragstart", markUserInteraction);
+      map.off("zoomstart", markUserInteraction);
       map.remove();
       mapRef.current = null;
     };
@@ -90,8 +108,10 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
   );
 
   useEffect(() => {
+    // Immediately prune stale routes whose endpoints changed while preserving unaffected ones
+    setPlannedRoutesByShipment((prev) => pruneStalePlannedRoutes(prev, verifiedShipments));
+
     if (!verifiedShipments.length) {
-      setPlannedRoutesByShipment({});
       setRouteNotice("");
       return undefined;
     }
@@ -101,6 +121,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
 
     Promise.allSettled(
       verifiedShipments.map(async ({ shipment, endpoints }) => {
+        const endpointKey = `${endpoints.origin.latitude},${endpoints.origin.longitude}->${endpoints.destination.latitude},${endpoints.destination.longitude}`;
         const data = await requestRoutePreview(
           {
             origin: endpoints.origin,
@@ -109,7 +130,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
           },
           { signal: controller.signal }
         );
-        return { shipmentId: shipment._id, route: data?.primaryRoute || null };
+        return { shipmentId: shipment._id, endpointKey, route: data?.primaryRoute || null };
       })
     ).then((results) => {
       if (!active) return;
@@ -117,7 +138,10 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
       let failedCount = 0;
       for (const res of results) {
         if (res.status === "fulfilled" && isValidGeoJsonLineString(res.value.route?.geometry)) {
-          next[res.value.shipmentId] = res.value.route;
+          next[res.value.shipmentId] = {
+            endpointKey: res.value.endpointKey,
+            route: res.value.route
+          };
         } else if (res.status === "rejected" && res.reason?.name !== "AbortError") {
           failedCount += 1;
         }
@@ -181,14 +205,15 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
     deviationLayer.clearLayers();
 
     const boundsPoints = [];
-    const loadedRouteIds = [];
+    const routeFingerprints = [];
 
     // 1. Planned road routes (only valid GeoJSON LineStrings)
     if (layers.plannedRoutes) {
       for (const { shipment, endpoints } of verifiedShipments) {
-        const route = plannedRoutesByShipment[shipment._id];
+        const entry = plannedRoutesByShipment[shipment._id];
+        const route = entry?.route;
         if (!route || !isValidGeoJsonLineString(route.geometry)) continue;
-        loadedRouteIds.push(`${shipment._id}:${route.geometry.coordinates.length}`);
+        routeFingerprints.push(`${shipment._id}=${buildRouteGeometryFingerprint(route)}`);
         const latLngs = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
         L.polyline(latLngs, {
           color: "#4f46e5",
@@ -273,14 +298,20 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
 
         marker.on("click", async () => {
           setSelectedVehicle(v);
+          const req = breadcrumbReqCtrlRef.current?.begin();
+          if (!req) return;
           try {
-            const data = await apiRequest(`/telemetry/vehicles/${v._id}/history?limit=100`);
+            const data = await apiRequest(`/telemetry/vehicles/${v._id}/history?limit=100`, {
+              signal: req.signal
+            });
+            if (!req.isCurrent()) return;
             const latLngs = (data?.points || [])
               .map((p) => p.location?.coordinates)
               .filter(isValidCoordinatePair)
               .map(([pLng, pLat]) => [pLat, pLng]);
             setSelectedBreadcrumbs({ vehicleId: v._id, points: latLngs });
-          } catch {
+          } catch (err) {
+            if (err?.name === "AbortError" || !req.isCurrent()) return;
             setSelectedBreadcrumbs({ vehicleId: v._id, points: [] });
           }
         });
@@ -293,7 +324,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
           const matchingShipment = verifiedShipments.find(
             ({ shipment }) => String(shipment.dispatch?.vehicle?._id || shipment.dispatch?.vehicle || "") === String(v._id)
           );
-          const planned = matchingShipment ? plannedRoutesByShipment[matchingShipment.shipment._id] : null;
+          const planned = matchingShipment ? plannedRoutesByShipment[matchingShipment.shipment._id]?.route : null;
           if (planned?.geometry) {
             const evalRes = evaluateVehicleRouteProgress({
               geometry: planned.geometry,
@@ -320,15 +351,20 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
       }
     }
 
-    // Recalculate viewport when initial markers load OR when async route geometries arrive/change
+    // Deterministic geometry-fingerprinted viewport fit; never interrupts manual pan/zoom
     const fitKey = [
-      plottedVehicles.length,
-      shipments.length,
-      loadedRouteIds.join(",")
+      plottedVehicles.length > 0 ? "hasV" : "noV",
+      shipments.length > 0 ? "hasS" : "noS",
+      routeFingerprints.join(";")
     ].join("|");
 
-    if (boundsPoints.length > 0 && lastFitKeyRef.current !== fitKey) {
-      map.fitBounds(boundsPoints, { padding: [32, 32], maxZoom: 13 });
+    if (boundsPoints.length > 0 && !userInteractedRef.current && lastFitKeyRef.current !== fitKey) {
+      programmaticFitRef.current = true;
+      try {
+        map.fitBounds(boundsPoints, { padding: [32, 32], maxZoom: 13 });
+      } finally {
+        programmaticFitRef.current = false;
+      }
       lastFitKeyRef.current = fitKey;
     }
   }, [plottedVehicles, shipments, verifiedShipments, plannedRoutesByShipment, layers]);
