@@ -88,10 +88,47 @@ export function validateEnvironment(env = process.env) {
     throw new Error("TRACCAR_WEBHOOK_SECRET must be a random value of at least 16 bytes in production");
   }
 
+  const valhallaBaseUrlRaw = typeof env.VALHALLA_BASE_URL === "string"
+    ? env.VALHALLA_BASE_URL.trim()
+    : "";
+  let valhallaBaseUrl = "";
+  if (valhallaBaseUrlRaw) {
+    let parsed;
+    try {
+      parsed = new URL(valhallaBaseUrlRaw);
+    } catch {
+      throw new Error("VALHALLA_BASE_URL must be a valid HTTP(S) URL");
+    }
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.search || parsed.hash) {
+      throw new Error("VALHALLA_BASE_URL must be a valid HTTP(S) base URL without query or hash");
+    }
+    valhallaBaseUrl = valhallaBaseUrlRaw.replace(/\/+$/, "");
+  }
+
+  const valhallaTimeoutMs = env.VALHALLA_TIMEOUT_MS === undefined || env.VALHALLA_TIMEOUT_MS === ""
+    ? 5000
+    : Number(env.VALHALLA_TIMEOUT_MS);
+  if (!Number.isInteger(valhallaTimeoutMs) || valhallaTimeoutMs < 1000 || valhallaTimeoutMs > 30000) {
+    throw new Error("VALHALLA_TIMEOUT_MS must be an integer between 1000 and 30000");
+  }
+
+  const valhallaApiKey = typeof env.VALHALLA_API_KEY === "string"
+    ? env.VALHALLA_API_KEY.trim()
+    : "";
+
   return {
     port: parsePort(env.PORT),
     clientOrigin: parseClientOrigin(env.CLIENT_URL, isProduction),
     trustProxy,
-    ...(traccarWebhookSecret ? { traccarWebhookSecret } : {})
+    ...(traccarWebhookSecret ? { traccarWebhookSecret } : {}),
+    ...(valhallaBaseUrl
+      ? {
+          valhalla: {
+            baseUrl: valhallaBaseUrl,
+            timeoutMs: valhallaTimeoutMs,
+            hasApiKey: Boolean(valhallaApiKey)
+          }
+        }
+      : {})
   };
 }

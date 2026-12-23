@@ -59,6 +59,28 @@ const shipmentSchema = new mongoose.Schema(
     },
     milestones: { type: [milestoneSchema], default: [] },
     activityLog: { type: [activitySchema], default: [] },
+    pickupLocation: {
+      type: new mongoose.Schema(
+        {
+          type: {
+            type: String,
+            enum: ["Point"],
+            required: true
+          },
+          coordinates: {
+            type: [Number],
+            required: true
+          },
+          source: {
+            type: String,
+            enum: ["explicit", "verified_facility", "city_centroid_fallback"],
+            default: undefined
+          }
+        },
+        { _id: false }
+      ),
+      default: undefined
+    },
     destinationGeofence: {
       type: new mongoose.Schema(
         {
@@ -74,7 +96,12 @@ const shipmentSchema = new mongoose.Schema(
             }
           },
           radiusMeters: { type: Number, min: 50, max: 50000, default: 500 },
-          enteredAt: { type: Date, default: null }
+          enteredAt: { type: Date, default: null },
+          source: {
+            type: String,
+            enum: ["explicit", "verified_facility", "city_centroid_fallback"],
+            default: undefined
+          }
         },
         { _id: false }
       ),
@@ -116,6 +143,7 @@ shipmentSchema.index({ createdAt: -1 });
 shipmentSchema.index({ expectedDelivery: 1, status: 1 });
 shipmentSchema.index({ customer: 1, createdAt: -1 });
 shipmentSchema.index({ dispatch: 1, status: 1 });
+shipmentSchema.index({ pickupLocation: "2dsphere" }, { sparse: true });
 shipmentSchema.index({ "destinationGeofence.center": "2dsphere" }, { sparse: true });
 shipmentSchema.index(
   {

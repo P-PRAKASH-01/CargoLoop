@@ -33,16 +33,37 @@ function hashString(text) {
 export function resolveHubLocation(name) {
   const raw = String(name || "").trim();
   if (!raw) {
-    return { name: "Unknown Hub", lat: 39.5, lng: -98.35, exact: false };
+    return {
+      name: "Unknown Hub",
+      lat: 39.5,
+      lng: -98.35,
+      exact: false,
+      precision: "hashed_fallback",
+      isVerifiedFacility: false
+    };
   }
   const found = KNOWN_HUBS.find((hub) => hub.match.test(raw));
   if (found) {
-    return { name: raw, lat: found.lat, lng: found.lng, exact: true };
+    return {
+      name: raw,
+      lat: found.lat,
+      lng: found.lng,
+      exact: true,
+      precision: "city_centroid",
+      isVerifiedFacility: false
+    };
   }
   const h = hashString(raw.toLowerCase());
   const lat = 26 + (h % 21) + ((h % 100) / 100);
   const lng = -120 + (h % 45) + (((h >> 4) % 100) / 100);
-  return { name: raw, lat: Number(lat.toFixed(4)), lng: Number(lng.toFixed(4)), exact: false };
+  return {
+    name: raw,
+    lat: Number(lat.toFixed(4)),
+    lng: Number(lng.toFixed(4)),
+    exact: false,
+    precision: "hashed_fallback",
+    isVerifiedFacility: false
+  };
 }
 
 const STATUS_PROGRESS = {

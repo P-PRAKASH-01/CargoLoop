@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext.jsx";
+import ShipmentRouteMap from "../components/ui/ShipmentRouteMap.jsx";
 import ShipmentStepper from "../components/ui/ShipmentStepper.jsx";
 import StatusBadge from "../components/ui/StatusBadge.jsx";
 import { apiRequest } from "../lib/api.js";
+import { connectTelemetrySocket } from "../lib/socket.js";
 import {
   formatShipmentDate,
   formatShipmentStatus,
@@ -24,6 +26,8 @@ export default function ShipmentDetailPage() {
   const [podSignatureRef, setPodSignatureRef] = useState("");
   const [podNotes, setPodNotes] = useState("");
   const [loading, setLoading] = useState(true);
+  const [liveVehicle, setLiveVehicle] = useState(null);
+  const [socketConnected, setSocketConnected] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -63,6 +67,41 @@ export default function ShipmentDetailPage() {
       controller.abort();
     };
   }, [id]);
+
+  const assignedVehicleId = shipment?.dispatch?.vehicle?._id || null;
+
+  useEffect(() => {
+    setLiveVehicle(shipment?.dispatch?.vehicle || null);
+  }, [shipment?.dispatch?.vehicle]);
+
+  useEffect(() => {
+    if (!assignedVehicleId) {
+      setSocketConnected(false);
+      return undefined;
+    }
+    return connectTelemetrySocket({
+      onConnect: () => setSocketConnected(true),
+      onDisconnect: () => setSocketConnected(false),
+      onVehicleLocation: (update) => {
+        if (update.vehicleId !== assignedVehicleId) return;
+        setLiveVehicle((prev) => ({
+          ...(prev || {}),
+          _id: update.vehicleId,
+          unitCode: update.unitCode,
+          licensePlate: update.licensePlate,
+          status: update.status,
+          gpsDeviceId: update.gpsDeviceId,
+          lastLocation: { type: "Point", coordinates: [update.longitude, update.latitude] },
+          lastSpeedKmh: update.speedKmh,
+          lastHeading: update.heading,
+          ignition: update.ignition,
+          positionSource: update.positionSource || "live_gps",
+          isStale: Boolean(update.isStale),
+          lastTelemetryAt: update.recordedAt
+        }));
+      }
+    });
+  }, [assignedVehicleId]);
 
   const availableStatuses = shipment ? SHIPMENT_TRANSITIONS[shipment.status] || [] : [];
   const timeline = shipment
@@ -145,6 +184,14 @@ export default function ShipmentDetailPage() {
       {notice && <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800" role="status">{notice}</p>}
 
       <ShipmentStepper status={shipment.status} />
+
+      <ShipmentRouteMap
+        shipment={shipment}
+        liveVehicle={liveVehicle}
+        socketConnected={socketConnected}
+        canEditShipment={user.role === "admin"}
+        onShipmentUpdated={loadShipment}
+      />
 
       {(shipment.customer || shipment.order || shipment.dispatch) && (
         <section className="grid gap-4 sm:grid-cols-3">

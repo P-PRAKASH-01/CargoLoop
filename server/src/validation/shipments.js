@@ -1,5 +1,15 @@
 import { httpError } from "../utils/httpError.js";
-import { validateObjectIdField } from "../utils/validation.js";
+import { assertAllowedFields, validateObjectIdField } from "../utils/validation.js";
+
+const PICKUP_LOCATION_FIELDS = new Set(["latitude", "longitude"]);
+const DESTINATION_GEOFENCE_FIELDS = new Set(["latitude", "longitude", "radiusMeters"]);
+
+function parseStrictFiniteNumber(value, field, { min, max }) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+    throw httpError(400, "INVALID_INPUT", `${field} must be a finite number between ${min} and ${max}`);
+  }
+  return value;
+}
 
 const shipmentStatuses = new Set([
   "created",
@@ -61,6 +71,7 @@ function parseMetadata(body, { partial = false } = {}) {
     "orderId",
     "serviceLevel",
     "weightKg",
+    "pickupLocation",
     "destinationGeofence"
   ]);
   const unknownFields = Object.keys(body).filter((key) => !allowedFields.has(key));
@@ -139,29 +150,38 @@ function parseMetadata(body, { partial = false } = {}) {
     result.order = null;
   }
 
+  if (Object.hasOwn(body, "pickupLocation")) {
+    if (body.pickupLocation === null) {
+      result.pickupLocation = undefined;
+    } else {
+      requireObject(body.pickupLocation);
+      assertAllowedFields(body.pickupLocation, PICKUP_LOCATION_FIELDS);
+      const lat = parseStrictFiniteNumber(body.pickupLocation.latitude, "pickupLocation.latitude", { min: -90, max: 90 });
+      const lng = parseStrictFiniteNumber(body.pickupLocation.longitude, "pickupLocation.longitude", { min: -180, max: 180 });
+      result.pickupLocation = {
+        type: "Point",
+        coordinates: [lng, lat],
+        source: "explicit"
+      };
+    }
+  }
+
   if (Object.hasOwn(body, "destinationGeofence")) {
     if (body.destinationGeofence === null) {
       result.destinationGeofence = undefined;
     } else {
       requireObject(body.destinationGeofence);
-      const lat = Number(body.destinationGeofence.latitude);
-      const lng = Number(body.destinationGeofence.longitude);
-      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
-        throw httpError(400, "INVALID_INPUT", "destinationGeofence.latitude must be between -90 and 90");
-      }
-      if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
-        throw httpError(400, "INVALID_INPUT", "destinationGeofence.longitude must be between -180 and 180");
-      }
+      assertAllowedFields(body.destinationGeofence, DESTINATION_GEOFENCE_FIELDS);
+      const lat = parseStrictFiniteNumber(body.destinationGeofence.latitude, "destinationGeofence.latitude", { min: -90, max: 90 });
+      const lng = parseStrictFiniteNumber(body.destinationGeofence.longitude, "destinationGeofence.longitude", { min: -180, max: 180 });
       const radius = body.destinationGeofence.radiusMeters === undefined
         ? 500
-        : Number(body.destinationGeofence.radiusMeters);
-      if (!Number.isFinite(radius) || radius < 50 || radius > 50000) {
-        throw httpError(400, "INVALID_INPUT", "destinationGeofence.radiusMeters must be between 50 and 50000");
-      }
+        : parseStrictFiniteNumber(body.destinationGeofence.radiusMeters, "destinationGeofence.radiusMeters", { min: 50, max: 50000 });
       result.destinationGeofence = {
         center: { type: "Point", coordinates: [lng, lat] },
         radiusMeters: Math.round(radius),
-        enteredAt: null
+        enteredAt: null,
+        source: "explicit"
       };
     }
   }

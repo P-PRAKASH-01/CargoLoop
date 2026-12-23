@@ -100,7 +100,14 @@ async function findShipment(id) {
     .populate("createdBy", "name email")
     .populate("customer", "customerCode companyName slaTier")
     .populate("order", "orderNumber status priority")
-    .populate("dispatch", "dispatchCode status routeLabel")
+    .populate({
+      path: "dispatch",
+      select: "dispatchCode status routeLabel vehicle",
+      populate: {
+        path: "vehicle",
+        select: "unitCode licensePlate type status gpsDeviceId lastLocation lastSpeedKmh lastHeading ignition lastTelemetryAt"
+      }
+    })
     .populate("milestones.recordedBy", "name email")
     .populate("activityLog.actor", "name email");
   if (!shipment) {
@@ -143,11 +150,12 @@ export async function createShipment(req, res) {
   }
   if (!input.destinationGeofence) {
     const resolved = resolveHubLocation(input.destination);
-    if (resolved.exact) {
+    if (resolved.isVerifiedFacility === true) {
       input.destinationGeofence = {
         center: { type: "Point", coordinates: [resolved.lng, resolved.lat] },
         radiusMeters: 500,
-        enteredAt: null
+        enteredAt: null,
+        source: "verified_facility"
       };
     }
   }
