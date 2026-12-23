@@ -9,15 +9,17 @@ import {
   buildVehiclePopupLines
 } from "../../lib/mapPopups.js";
 import {
+  buildVerifiedShipmentsRouteKey,
   classifyVehicleTelemetry,
   evaluateVehicleRouteProgress,
-  extractShipmentEndpoints,
   formatDistanceMeters,
   formatRouteDistance,
   formatRouteDuration,
   isValidCoordinatePair,
   isValidGeoJsonLineString,
-  requestRoutePreview
+  MAX_CONCURRENT_FLEET_ROUTES,
+  requestRoutePreview,
+  selectShipmentsForRouteLoading
 } from "../../lib/routeIntelligence.js";
 
 const DEFAULT_CENTER = [19.076, 72.8777];
@@ -31,9 +33,10 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
   const breadcrumbLayerRef = useRef(null);
   const deviationLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
-  const hasFittedBoundsRef = useRef(false);
+  const lastFitKeyRef = useRef("");
 
   const [selectedVehicle, setSelectedVehicle] = useState(null);
+  const [selectedBreadcrumbs, setSelectedBreadcrumbs] = useState({ vehicleId: null, points: [] });
   const [plannedRoutesByShipment, setPlannedRoutesByShipment] = useState({});
   const [routeNotice, setRouteNotice] = useState("");
   const [layers, setLayers] = useState({
@@ -71,16 +74,20 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
     };
   }, []);
 
-  // Fetch road-network planned routes for shipments with verified endpoints (no straight-line fallback)
-  const verifiedShipments = useMemo(
-    () => shipments
-      .map((s) => ({ shipment: s, endpoints: extractShipmentEndpoints(s) }))
-      .filter((item) => item.endpoints.hasVerifiedEndpoints)
-      .slice(0, 10),
-    [shipments]
+  // Intentional, priority-based route loading capped at MAX_CONCURRENT_FLEET_ROUTES
+  const routeSelection = useMemo(
+    () => selectShipmentsForRouteLoading(shipments, {
+      maxRoutes: MAX_CONCURRENT_FLEET_ROUTES,
+      priorityVehicleId: selectedVehicle?._id || null
+    }),
+    [shipments, selectedVehicle?._id]
   );
 
-  const verifiedKey = verifiedShipments.map((i) => i.shipment._id).join(",");
+  const verifiedShipments = routeSelection.selected;
+  const verifiedRouteKey = useMemo(
+    () => buildVerifiedShipmentsRouteKey(verifiedShipments),
+    [verifiedShipments]
+  );
 
   useEffect(() => {
     if (!verifiedShipments.length) {
@@ -127,16 +134,39 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
       active = false;
       controller.abort();
     };
-  }, [verifiedKey]);
+  }, [verifiedRouteKey]);
 
+  // Classify ALL vehicles so offline/missing/invalid GPS vehicles are accurately counted
   const classifiedVehicles = useMemo(
-    () => vehicles
-      .map((v) => ({ vehicle: v, telemetry: classifyVehicleTelemetry(v) }))
-      .filter((item) => item.telemetry.hasValidLocation),
+    () => vehicles.map((v) => ({ vehicle: v, telemetry: classifyVehicleTelemetry(v) })),
     [vehicles]
   );
+  const plottedVehicles = useMemo(
+    () => classifiedVehicles.filter((item) => item.telemetry.hasValidLocation),
+    [classifiedVehicles]
+  );
 
-  // Render independent layers
+  // Render persisted GPS breadcrumb history whenever selectedBreadcrumbs or layer visibility changes
+  useEffect(() => {
+    const breadcrumbLayer = breadcrumbLayerRef.current;
+    if (!breadcrumbLayer) return;
+    breadcrumbLayer.clearLayers();
+    if (layers.breadcrumbs && selectedBreadcrumbs.points.length > 1) {
+      L.polyline(selectedBreadcrumbs.points, {
+        color: "#0284c7",
+        weight: 3.5,
+        opacity: 0.85
+      })
+        .bindPopup(
+          buildPopupElement("Actual GPS Breadcrumbs", [
+            `${selectedBreadcrumbs.points.length} recorded GPS points`
+          ])
+        )
+        .addTo(breadcrumbLayer);
+    }
+  }, [layers.breadcrumbs, selectedBreadcrumbs]);
+
+  // Render planned routes, geofences, vehicles, and deviation indicators
   useEffect(() => {
     const map = mapRef.current;
     const routeLayer = routeLayerRef.current;
@@ -151,12 +181,14 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
     deviationLayer.clearLayers();
 
     const boundsPoints = [];
+    const loadedRouteIds = [];
 
     // 1. Planned road routes (only valid GeoJSON LineStrings)
     if (layers.plannedRoutes) {
       for (const { shipment, endpoints } of verifiedShipments) {
         const route = plannedRoutesByShipment[shipment._id];
         if (!route || !isValidGeoJsonLineString(route.geometry)) continue;
+        loadedRouteIds.push(`${shipment._id}:${route.geometry.coordinates.length}`);
         const latLngs = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
         L.polyline(latLngs, {
           color: "#4f46e5",
@@ -211,7 +243,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
 
     // 3. Multiple simultaneous vehicles (live / stale / offline) + optional deviation check
     if (layers.vehicles) {
-      for (const { vehicle: v, telemetry } of classifiedVehicles) {
+      for (const { vehicle: v, telemetry } of plottedVehicles) {
         const [lng, lat] = v.lastLocation.coordinates;
         const isLive = telemetry.status === "live";
         const isOffline = telemetry.status === "offline";
@@ -241,21 +273,15 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
 
         marker.on("click", async () => {
           setSelectedVehicle(v);
-          if (!breadcrumbLayerRef.current || !layers.breadcrumbs) return;
-          breadcrumbLayerRef.current.clearLayers();
           try {
             const data = await apiRequest(`/telemetry/vehicles/${v._id}/history?limit=100`);
             const latLngs = (data?.points || [])
               .map((p) => p.location?.coordinates)
               .filter(isValidCoordinatePair)
               .map(([pLng, pLat]) => [pLat, pLng]);
-            if (latLngs.length > 1) {
-              L.polyline(latLngs, { color: "#0284c7", weight: 3.5, opacity: 0.85 }).addTo(
-                breadcrumbLayerRef.current
-              );
-            }
+            setSelectedBreadcrumbs({ vehicleId: v._id, points: latLngs });
           } catch {
-            // Ignore breadcrumb fetch errors on click
+            setSelectedBreadcrumbs({ vehicleId: v._id, points: [] });
           }
         });
 
@@ -294,14 +320,23 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
       }
     }
 
-    if (boundsPoints.length > 0 && !hasFittedBoundsRef.current) {
-      map.fitBounds(boundsPoints, { padding: [32, 32], maxZoom: 13 });
-      hasFittedBoundsRef.current = true;
-    }
-  }, [classifiedVehicles, shipments, verifiedShipments, plannedRoutesByShipment, layers]);
+    // Recalculate viewport when initial markers load OR when async route geometries arrive/change
+    const fitKey = [
+      plottedVehicles.length,
+      shipments.length,
+      loadedRouteIds.join(",")
+    ].join("|");
 
+    if (boundsPoints.length > 0 && lastFitKeyRef.current !== fitKey) {
+      map.fitBounds(boundsPoints, { padding: [32, 32], maxZoom: 13 });
+      lastFitKeyRef.current = fitKey;
+    }
+  }, [plottedVehicles, shipments, verifiedShipments, plannedRoutesByShipment, layers]);
+
+  const totalVehicles = classifiedVehicles.length;
   const staleCount = classifiedVehicles.filter((i) => i.telemetry.status === "stale").length;
   const offlineCount = classifiedVehicles.filter((i) => i.telemetry.status === "offline").length;
+  const unmappedCount = totalVehicles - plottedVehicles.length;
 
   return (
     <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -309,7 +344,8 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
         <div>
           <h2 className="text-base font-semibold text-slate-900">Live GPS Fleet Map (Traccar Telemetry)</h2>
           <p className="text-xs text-slate-500">
-            {classifiedVehicles.length} tracked vehicle(s) ({staleCount} stale &gt;15m, {offlineCount} offline &gt;60m) · Click a marker for GPS breadcrumbs.
+            {plottedVehicles.length} of {totalVehicles} vehicle(s) mapped ({staleCount} stale &gt;15m, {offlineCount} offline
+            {unmappedCount > 0 ? `, ${unmappedCount} without valid GPS` : ""}) · Click a marker for GPS breadcrumbs.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -347,12 +383,7 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
           <button
             key={key}
             type="button"
-            onClick={() => {
-              if (key === "breadcrumbs" && layers.breadcrumbs && breadcrumbLayerRef.current) {
-                breadcrumbLayerRef.current.clearLayers();
-              }
-              setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
-            }}
+            onClick={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
             className={`rounded-md px-2.5 py-1 font-medium transition ${
               layers[key]
                 ? "bg-slate-900 text-white"
@@ -363,6 +394,12 @@ export default function LiveFleetMap({ vehicles = [], shipments = [], socketConn
           </button>
         ))}
       </div>
+
+      {routeSelection.omittedCount > 0 && (
+        <div className="border-b border-sky-100 bg-sky-50 px-5 py-2 text-xs text-sky-900">
+          Showing road routes for {verifiedShipments.length} of {routeSelection.totalVerifiedCount} shipments with verified coordinates (prioritizing selected and urgent dispatches; {routeSelection.omittedCount} omitted to protect routing capacity).
+        </div>
+      )}
 
       {routeNotice && (
         <div className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-xs text-amber-800">

@@ -14,14 +14,21 @@
 4. **Source & Destination Markers**: Verified pickup marker, destination marker, and destination geofence circle.
 5. **Route Deviation Indicator**: Red dashed connector from an off-route vehicle to its nearest point on the planned route, with GPS accuracy suppression (`uncertain_gps`) when `distanceFromRouteMeters <= thresholdMeters + accuracyMeters`.
 
-## 3. Environment & Deployment Requirements
+## 3. Fleet Route-Loading Strategy (`LiveFleetMap.jsx`)
+
+To protect Valhalla routing capacity and respect API rate limits when many shipments are active simultaneously:
+- `selectShipmentsForRouteLoading` filters shipments with verified pickup and destination provenance (`hasVerifiedEndpoints`), prioritizes any shipment assigned to the currently selected vehicle, then orders by operational urgency (`delayed` → `out_for_delivery` → `in_transit` → `picked_up`) and earliest `expectedDelivery`.
+- Concurrent fleet-map route previews are capped at `MAX_CONCURRENT_FLEET_ROUTES = 10`. When additional verified shipments are omitted, `LiveFleetMap` displays an explicit banner stating how many routes are shown and how many were omitted.
+- Endpoint coordinate changes are tracked via `buildVerifiedShipmentsRouteKey` so coordinate updates trigger route recalculation and viewport refitting.
+
+## 4. Environment & Deployment Requirements
 
 - `VALHALLA_BASE_URL`: Required for road-network routing (self-hosted or private Valhalla instance with regional `.osm.pbf` map data).
 - `VALHALLA_API_KEY`: Optional server-side bearer token.
 - `VALHALLA_TIMEOUT_MS`: Bounded request timeout (`1000`–`30000`, default `5000`).
 - `ROUTE_DEVIATION_THRESHOLD_METERS`: Optional server-side deviation threshold (`50`–`50000`, default `500`).
 
-## 4. Known Limitations
+## 5. Known Limitations
 
 - **Live Valhalla & Real-Device GPS Testing**: Automated tests verify Valhalla integration via a local mock HTTP server and Traccar payloads via simulated HTTP webhooks. End-to-end verification against a live Valhalla engine with `.osm.pbf` road data and physical Traccar GPS hardware is required in staging before declaring production readiness.
 - **Authoritative Vehicle Physical Specs**: `Vehicle` does not yet store physical height/width/length/gross weight, so truck routes use `generic_truck` costing (`compatibilityStatus: "not_verified"`).

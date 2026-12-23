@@ -181,6 +181,64 @@ export function formatDistanceMeters(meters) {
   return `${(meters / 1000).toFixed(1)} km`;
 }
 
+export const MAX_CONCURRENT_FLEET_ROUTES = 10;
+
+const ROUTE_PRIORITY_WEIGHT = {
+  delayed: 0,
+  out_for_delivery: 1,
+  in_transit: 2,
+  picked_up: 3
+};
+
+/**
+ * Selects verified shipments for fleet-wide road route loading using an intentional
+ * priority order (selected vehicle/shipment first, then delayed/active shipments by
+ * expected delivery) up to maxRoutes, returning omittedCount for UI transparency.
+ */
+export function selectShipmentsForRouteLoading(
+  shipments = [],
+  { maxRoutes = MAX_CONCURRENT_FLEET_ROUTES, priorityVehicleId = null } = {}
+) {
+  const verified = shipments
+    .map((s) => ({ shipment: s, endpoints: extractShipmentEndpoints(s) }))
+    .filter((item) => item.endpoints.hasVerifiedEndpoints);
+
+  const sorted = [...verified].sort((a, b) => {
+    const aMatch = priorityVehicleId
+      && String(a.shipment.dispatch?.vehicle?._id || a.shipment.dispatch?.vehicle || "") === String(priorityVehicleId);
+    const bMatch = priorityVehicleId
+      && String(b.shipment.dispatch?.vehicle?._id || b.shipment.dispatch?.vehicle || "") === String(priorityVehicleId);
+    if (aMatch !== bMatch) return aMatch ? -1 : 1;
+
+    const aWeight = ROUTE_PRIORITY_WEIGHT[a.shipment.status] ?? 4;
+    const bWeight = ROUTE_PRIORITY_WEIGHT[b.shipment.status] ?? 4;
+    if (aWeight !== bWeight) return aWeight - bWeight;
+
+    const aDue = a.shipment.expectedDelivery ? new Date(a.shipment.expectedDelivery).valueOf() : Infinity;
+    const bDue = b.shipment.expectedDelivery ? new Date(b.shipment.expectedDelivery).valueOf() : Infinity;
+    return aDue - bDue;
+  });
+
+  const selected = sorted.slice(0, maxRoutes);
+  return {
+    selected,
+    totalVerifiedCount: verified.length,
+    omittedCount: Math.max(0, verified.length - selected.length)
+  };
+}
+
+/**
+ * Builds a deterministic dependency key incorporating shipment IDs AND their
+ * pickup/destination coordinates so coordinate edits trigger route recalculation.
+ */
+export function buildVerifiedShipmentsRouteKey(verifiedItems = []) {
+  return verifiedItems
+    .map(({ shipment, endpoints }) => (
+      `${shipment._id}:${endpoints.origin.latitude},${endpoints.origin.longitude}->${endpoints.destination.latitude},${endpoints.destination.longitude}`
+    ))
+    .join("|");
+}
+
 /**
  * Extracts verified pickup and destination coordinates from a shipment record.
  * Returns null for missing or unverified/legacy-fallback coordinates; never fabricates coordinates.

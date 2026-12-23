@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildVerifiedShipmentsRouteKey,
   classifyVehicleTelemetry,
   evaluateVehicleRouteProgress,
   extractShipmentEndpoints,
@@ -8,7 +9,8 @@ import {
   formatRouteDistance,
   formatRouteDuration,
   isValidCoordinatePair,
-  isValidGeoJsonLineString
+  isValidGeoJsonLineString,
+  selectShipmentsForRouteLoading
 } from "../src/lib/routeIntelligence.js";
 
 test("extractShipmentEndpoints requires verified provenance for both pickupLocation and destinationGeofence", () => {
@@ -106,4 +108,42 @@ test("evaluateVehicleRouteProgress handles unavailable route data and detects ro
   assert.equal(res.status, "deviated");
   assert.equal(res.deviated, true);
   assert.ok(res.progressRatio > 0.45 && res.progressRatio < 0.55);
+});
+
+test("buildVerifiedShipmentsRouteKey changes when endpoint coordinates change for the same shipment ID", () => {
+  const s1 = {
+    _id: "ship-1",
+    pickupLocation: { type: "Point", coordinates: [72.8777, 19.076], source: "explicit" },
+    destinationGeofence: { center: { type: "Point", coordinates: [73.8567, 18.5204] }, source: "explicit" }
+  };
+  const s1Moved = {
+    _id: "ship-1",
+    pickupLocation: { type: "Point", coordinates: [72.9001, 19.1001], source: "explicit" },
+    destinationGeofence: { center: { type: "Point", coordinates: [73.8567, 18.5204] }, source: "explicit" }
+  };
+
+  const k1 = buildVerifiedShipmentsRouteKey(selectShipmentsForRouteLoading([s1]).selected);
+  const k2 = buildVerifiedShipmentsRouteKey(selectShipmentsForRouteLoading([s1Moved]).selected);
+  assert.notEqual(k1, k2);
+});
+
+test("selectShipmentsForRouteLoading prioritizes selected vehicle and delayed shipments and reports omittedCount", () => {
+  const mkShipment = (id, status, vehicleId = null) => ({
+    _id: id,
+    status,
+    dispatch: vehicleId ? { vehicle: vehicleId } : null,
+    pickupLocation: { type: "Point", coordinates: [72.8777, 19.076], source: "explicit" },
+    destinationGeofence: { center: { type: "Point", coordinates: [73.8567, 18.5204] }, source: "explicit" }
+  });
+
+  const list = [
+    mkShipment("s1", "in_transit", "v1"),
+    mkShipment("s2", "delayed", "v2"),
+    mkShipment("s3", "picked_up", "v3")
+  ];
+
+  const result = selectShipmentsForRouteLoading(list, { maxRoutes: 2, priorityVehicleId: "v3" });
+  assert.equal(result.totalVerifiedCount, 3);
+  assert.equal(result.omittedCount, 1);
+  assert.deepEqual(result.selected.map((i) => i.shipment._id), ["s3", "s2"]);
 });
