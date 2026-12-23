@@ -150,11 +150,12 @@ export async function createShipment(req, res) {
   }
   if (!input.destinationGeofence) {
     const resolved = resolveHubLocation(input.destination);
-    if (resolved.exact) {
+    if (resolved.isVerifiedFacility === true) {
       input.destinationGeofence = {
         center: { type: "Point", coordinates: [resolved.lng, resolved.lat] },
         radiusMeters: 500,
-        enteredAt: null
+        enteredAt: null,
+        source: "verified_facility"
       };
     }
   }

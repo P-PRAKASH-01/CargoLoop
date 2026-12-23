@@ -1,12 +1,15 @@
 import { apiRequest } from "./api.js";
 
+const VERIFIED_DESTINATION_SOURCES = new Set(["explicit", "verified_facility"]);
+
 /**
  * Extracts verified pickup and destination coordinates from a shipment record.
- * Returns null for missing coordinates; never fabricates or hashes coordinates.
+ * Returns null for missing or unverified/legacy-fallback coordinates; never fabricates coordinates.
  */
 export function extractShipmentEndpoints(shipment) {
   const pickupCoords = shipment?.pickupLocation?.coordinates;
-  const destCoords = shipment?.destinationGeofence?.center?.coordinates;
+  const destGeofence = shipment?.destinationGeofence;
+  const destCoords = destGeofence?.center?.coordinates;
 
   const origin = Array.isArray(pickupCoords)
     && pickupCoords.length === 2
@@ -15,16 +18,20 @@ export function extractShipmentEndpoints(shipment) {
     ? { latitude: pickupCoords[1], longitude: pickupCoords[0] }
     : null;
 
-  const destination = Array.isArray(destCoords)
+  const hasRawDestination = Array.isArray(destCoords)
     && destCoords.length === 2
     && Number.isFinite(destCoords[0])
-    && Number.isFinite(destCoords[1])
+    && Number.isFinite(destCoords[1]);
+
+  const isVerifiedDestination = hasRawDestination && VERIFIED_DESTINATION_SOURCES.has(destGeofence?.source);
+  const destination = isVerifiedDestination
     ? { latitude: destCoords[1], longitude: destCoords[0] }
     : null;
 
   return {
     origin,
     destination,
+    hasUnverifiedDestination: Boolean(hasRawDestination && !isVerifiedDestination),
     hasVerifiedEndpoints: Boolean(origin && destination)
   };
 }

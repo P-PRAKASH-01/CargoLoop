@@ -14,6 +14,7 @@ import {
   parseRoutePreviewInput,
   resolveValhallaCosting
 } from "../src/modules/route-intelligence/index.js";
+import { parseShipmentCreateInput } from "../src/validation/shipments.js";
 
 // Encodes [lat, lng] pairs into precision-6 polyline for test fixtures.
 function encodePolyline6(points) {
@@ -170,6 +171,66 @@ test("parseRoutePreviewInput enforces numeric coordinates, preserves 0/boundary 
     }),
     { status: 400, code: "INVALID_INPUT" }
   );
+});
+
+test("parseShipmentCreateInput enforces strict numeric coordinates for pickupLocation and destinationGeofence", () => {
+  const zeroCoords = parseShipmentCreateInput({
+    origin: "Null Island Dock",
+    destination: "Boundary Port",
+    senderName: "Sender",
+    recipientName: "Recipient",
+    pickupLocation: { latitude: 0, longitude: 0 },
+    destinationGeofence: { latitude: -90, longitude: 180, radiusMeters: 50 }
+  });
+  assert.deepEqual(zeroCoords.pickupLocation, { type: "Point", coordinates: [0, 0] });
+  assert.equal(zeroCoords.destinationGeofence.source, "explicit");
+  assert.deepEqual(zeroCoords.destinationGeofence.center.coordinates, [180, -90]);
+
+  for (const bad of [null, "", "19.0", true, false, NaN, Infinity, 90.1, -90.1]) {
+    assert.throws(
+      () => parseShipmentCreateInput({
+        origin: "A",
+        destination: "B",
+        senderName: "S",
+        recipientName: "R",
+        pickupLocation: { latitude: bad, longitude: 72 }
+      }),
+      { status: 400, code: "INVALID_INPUT" }
+    );
+    assert.throws(
+      () => parseShipmentCreateInput({
+        origin: "A",
+        destination: "B",
+        senderName: "S",
+        recipientName: "R",
+        destinationGeofence: { latitude: bad, longitude: 72 }
+      }),
+      { status: 400, code: "INVALID_INPUT" }
+    );
+  }
+
+  for (const badLng of [null, "", "72.8", true, NaN, 180.1, -180.1]) {
+    assert.throws(
+      () => parseShipmentCreateInput({
+        origin: "A",
+        destination: "B",
+        senderName: "S",
+        recipientName: "R",
+        pickupLocation: { latitude: 19, longitude: badLng }
+      }),
+      { status: 400, code: "INVALID_INPUT" }
+    );
+    assert.throws(
+      () => parseShipmentCreateInput({
+        origin: "A",
+        destination: "B",
+        senderName: "S",
+        recipientName: "R",
+        destinationGeofence: { latitude: 19, longitude: badLng }
+      }),
+      { status: 400, code: "INVALID_INPUT" }
+    );
+  }
 });
 
 test("Route Intelligence API: auth, success, alternatives, provider failures, timeouts, and pickupLocation", async () => {
@@ -434,7 +495,7 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
     });
     assert.equal(mismatchRes.status, 400);
 
-    // 8. Shipment pickupLocation: city-centre hub string must NOT auto-populate verified pickupLocation
+    // 8. Shipment creation: city-centre hub strings must NOT auto-populate pickupLocation or destinationGeofence
     const knownRes = await fetch(`${apiOrigin}/api/shipments`, {
       method: "POST",
       headers: {
@@ -443,7 +504,7 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
       },
       body: JSON.stringify({
         origin: "Mumbai Hub",
-        destination: "Unknown Warehouse Z99",
+        destination: "Delhi Hub",
         senderName: "Sender Co",
         recipientName: "Recipient Co"
       })
@@ -456,6 +517,28 @@ test("Route Intelligence API: auth, success, alternatives, provider failures, ti
     const saved = await Shipment.findById(knownShipment._id).lean();
     assert.equal(saved.pickupLocation, undefined);
     assert.equal(saved.destinationGeofence, undefined);
+
+    // 9. Explicit manual coordinates persist with verified destination provenance
+    const explicitRes = await fetch(`${apiOrigin}/api/shipments`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`
+      },
+      body: JSON.stringify({
+        origin: "Mumbai Facility",
+        destination: "Delhi Facility",
+        senderName: "Sender Co",
+        recipientName: "Recipient Co",
+        pickupLocation: { latitude: 19.076, longitude: 72.8777 },
+        destinationGeofence: { latitude: 28.6139, longitude: 77.209, radiusMeters: 600 }
+      })
+    });
+    assert.equal(explicitRes.status, 201);
+    const explicitShipment = (await explicitRes.json()).data.shipment;
+    assert.deepEqual(explicitShipment.pickupLocation.coordinates, [72.8777, 19.076]);
+    assert.equal(explicitShipment.destinationGeofence.source, "explicit");
+    assert.deepEqual(explicitShipment.destinationGeofence.center.coordinates, [77.209, 28.6139]);
   } finally {
     if (prevValhallaUrl === undefined) delete process.env.VALHALLA_BASE_URL;
     else process.env.VALHALLA_BASE_URL = prevValhallaUrl;

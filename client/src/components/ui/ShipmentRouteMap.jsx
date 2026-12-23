@@ -50,8 +50,9 @@ export default function ShipmentRouteMap({
 
   const endpoints = useMemo(() => extractShipmentEndpoints(shipment), [shipment]);
   const [manualPickup, setManualPickup] = useState(null);
-  const [pickingOnMap, setPickingOnMap] = useState(false);
-  const [savingPickup, setSavingPickup] = useState(false);
+  const [manualDestination, setManualDestination] = useState(null);
+  const [pickingMode, setPickingMode] = useState(null); // "pickup" | "destination" | null
+  const [savingCoords, setSavingCoords] = useState(false);
 
   const [routeData, setRouteData] = useState(null);
   const [selectedRouteId, setSelectedRouteId] = useState("primary");
@@ -59,12 +60,13 @@ export default function ShipmentRouteMap({
   const [routeError, setRouteError] = useState("");
 
   const activeOrigin = manualPickup || endpoints.origin;
-  const activeDestination = endpoints.destination;
+  const activeDestination = manualDestination || endpoints.destination;
   const vehicle = liveVehicle || shipment?.dispatch?.vehicle || null;
 
   useEffect(() => {
     setManualPickup(null);
-    setPickingOnMap(false);
+    setManualDestination(null);
+    setPickingMode(null);
     lastFitKeyRef.current = "";
   }, [shipment?._id]);
 
@@ -92,24 +94,28 @@ export default function ShipmentRouteMap({
     };
   }, []);
 
-  // Map click handler for selecting pickup coordinates when missing or requested
+  // Map click handler for selecting pickup or destination coordinates
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return undefined;
 
     const handleMapClick = (event) => {
-      if (!pickingOnMap) return;
+      if (!pickingMode) return;
       const lat = Number(event.latlng.lat.toFixed(6));
       const lng = Number(event.latlng.lng.toFixed(6));
-      setManualPickup({ latitude: lat, longitude: lng });
-      setPickingOnMap(false);
+      if (pickingMode === "pickup") {
+        setManualPickup({ latitude: lat, longitude: lng });
+      } else if (pickingMode === "destination") {
+        setManualDestination({ latitude: lat, longitude: lng });
+      }
+      setPickingMode(null);
     };
 
     map.on("click", handleMapClick);
     return () => {
       map.off("click", handleMapClick);
     };
-  }, [pickingOnMap]);
+  }, [pickingMode]);
 
   // Fetch route preview whenever verified origin + destination exist
   useEffect(() => {
@@ -333,22 +339,33 @@ export default function ShipmentRouteMap({
     }
   }, [routeData, selectedRouteId, activeOrigin, activeDestination, vehicle, shipment, manualPickup]);
 
-  async function handleSavePickupCoordinates() {
-    if (!manualPickup || !shipment?._id) return;
-    setSavingPickup(true);
+  async function handleSaveCoordinates() {
+    if ((!manualPickup && !manualDestination) || !shipment?._id) return;
+    setSavingCoords(true);
     try {
+      const body = {};
+      if (manualPickup) {
+        body.pickupLocation = manualPickup;
+      }
+      if (manualDestination) {
+        body.destinationGeofence = {
+          ...manualDestination,
+          radiusMeters: shipment?.destinationGeofence?.radiusMeters || 500
+        };
+      }
       await apiRequest(`/shipments/${shipment._id}`, {
         method: "PATCH",
-        body: { pickupLocation: manualPickup }
+        body
       });
       setManualPickup(null);
+      setManualDestination(null);
       if (onShipmentUpdated) {
         await onShipmentUpdated();
       }
     } catch (err) {
-      setRouteError(err.message || "Unable to save pickup coordinates.");
+      setRouteError(err.message || "Unable to save coordinates.");
     } finally {
-      setSavingPickup(false);
+      setSavingCoords(false);
     }
   }
 
@@ -383,28 +400,38 @@ export default function ShipmentRouteMap({
             </span>
           )}
 
-          {activeDestination && (
-            <button
-              type="button"
-              onClick={() => setPickingOnMap((v) => !v)}
-              className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                pickingOnMap
-                  ? "border-emerald-600 bg-emerald-50 text-emerald-800"
-                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-              }`}
-            >
-              {pickingOnMap ? "Click map to set pickup…" : activeOrigin ? "Change pickup pin" : "Select pickup on map"}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setPickingMode((m) => (m === "pickup" ? null : "pickup"))}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+              pickingMode === "pickup"
+                ? "border-emerald-600 bg-emerald-50 text-emerald-800"
+                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            {pickingMode === "pickup" ? "Click map to set pickup…" : activeOrigin ? "Change pickup pin" : "Select pickup on map"}
+          </button>
 
-          {manualPickup && canEditShipment && (
+          <button
+            type="button"
+            onClick={() => setPickingMode((m) => (m === "destination" ? null : "destination"))}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+              pickingMode === "destination"
+                ? "border-rose-600 bg-rose-50 text-rose-800"
+                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            {pickingMode === "destination" ? "Click map to set destination…" : activeDestination ? "Change destination pin" : "Select destination on map"}
+          </button>
+
+          {(manualPickup || manualDestination) && canEditShipment && (
             <button
               type="button"
-              disabled={savingPickup}
-              onClick={handleSavePickupCoordinates}
+              disabled={savingCoords}
+              onClick={handleSaveCoordinates}
               className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
             >
-              {savingPickup ? "Saving…" : "Save Pickup Coordinates"}
+              {savingCoords ? "Saving…" : "Save Coordinates"}
             </button>
           )}
         </div>
@@ -412,7 +439,9 @@ export default function ShipmentRouteMap({
 
       {!activeDestination && (
         <div className="border-b border-amber-100 bg-amber-50 px-5 py-2.5 text-xs text-amber-800">
-          Verified destination coordinates are not set for this shipment, so route preview is unavailable.
+          {endpoints.hasUnverifiedDestination
+            ? "Existing destination coordinates lack verified facility provenance and are not used for routing. Select a verified destination on the map."
+            : "Verified destination coordinates are not set for this shipment, so route preview is unavailable."}
         </div>
       )}
 
@@ -432,7 +461,7 @@ export default function ShipmentRouteMap({
       <div className="relative">
         <div
           ref={containerRef}
-          className={`h-[380px] w-full ${pickingOnMap ? "cursor-crosshair" : ""}`}
+          className={`h-[380px] w-full ${pickingMode ? "cursor-crosshair" : ""}`}
         />
         {routeLoading && (
           <div className="pointer-events-none absolute right-3 top-3 z-[400] rounded-lg bg-white/95 px-3 py-1.5 text-xs font-medium text-slate-700 shadow">
